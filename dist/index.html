@@ -327,6 +327,7 @@ pre {
     <div class="r"><span><i class="dot" style="background:var(--c-sync)"></i>CPU sync / upload</span><span id="h-sync">–</span></div>
     <div class="r"><span><i class="dot" style="background:var(--c-rend)"></i>CPU render submit</span><span id="h-render">–</span></div>
     <div class="r"><span><i class="dot" style="background:var(--c-gpu)"></i>GPU pass time</span><span id="h-gpu">–</span></div>
+    <div class="r"><span>GPU by pass</span><span id="h-pass">–</span></div>
     <div class="sep"></div>
     <div class="r"><span>CPU→GPU copy</span><span id="h-bw">–</span></div>
     <div class="r"><span>Visible / draws</span><span id="h-calls">–</span></div>
@@ -534,16 +535,16 @@ const MODES = [
   {
     id: 'raster', tier: 'raster', gpuMade: true, raster: true, short: 'Raster2d', tag: 'compute', name: 'Resident Raster2d (compute rasterizer)',
     grade: 'S', best: true, plain: 'Small sprites skip the triangle hardware: a compute shader works out their pixels itself, and each pixel keeps the index of the top sprite with one 32-bit atomic. The colour is looked up from that index at the end. Only big sprites use triangles.',
-    why: 'Expected best overall: one pass, 16 B per sprite, and a sprite of a few pixels costs a few atomics instead of two triangles. Works on every WebGPU GPU: no 64-bit atomics needed.',
+    why: 'Expected best overall: one pass, 16 B per sprite, and a sprite of a few pixels costs a few atomics instead of two triangles. Works on every WebGPU GPU: no 64-bit atomics needed. No early-z: in 2D it costs more than it saves (see Raster2d + EZ).',
     needs: 'WebGPU', simLbl: 'C Cmds + WGSL', apiLbl: 'Raw WebGPU', bytesPerObj: 0, fixedBytes: 320, drawLbl: '1 dispatch + HW + resolve', bodyBytes: 16, bufBytes: 8,
-    desc: 'One compute pass steps every sprite and rasterizes it if its pixel box is at most 64 px²: for each covered pixel, atomicMax(pixel, index + 1). Painter\'s order is "highest index wins", so the max is exact and order-independent, and 32 bits hold it (Resident3d needs 64-bit atomics to pack depth and colour). Early-z: an atomicLoad skips pixels a higher index already owns. Bigger sprites go to the hardware as triangles whose fragment shader does the same atomicMax into the same buffer, so there is no merge step. A fullscreen pass turns indices into colours.'
+    desc: 'One compute pass steps every sprite and rasterizes it if its pixel box is at most 64 px²: for each covered pixel, atomicMax(pixel, index + 1). Painter\'s order is "highest index wins", so the max is exact and order-independent, and 32 bits hold it (Resident3d needs 64-bit atomics to pack depth and colour). No early-z check: the 32-bit atomicMax is already the cheapest way to touch a pixel (an atomicLoad first is a second atomic on D3D12 and gains nothing when sprites overlap little; Raster2d + EZ measures it). Bigger sprites go to the hardware as triangles whose fragment shader does the same atomicMax into the same buffer, so there is no merge step. A fullscreen pass turns indices into colours.'
   },
   {
-    id: 'raster_noez', tier: 'raster', gpuMade: true, raster: true, short: 'Raster2d − EZ', tag: 'ablation', name: 'Raster2d without early-z',
-    grade: 'A+', plain: 'Raster2d without the early-z check: every covered pixel of every sprite does an atomic write, even where a sprite in front already owns it.',
-    why: 'Ablation: the gap to Raster2d is what early-z buys. It grows with overlap.',
+    id: 'raster_ez', tier: 'raster', gpuMade: true, raster: true, short: 'Raster2d + EZ', tag: 'ablation', name: 'Raster2d with early-z',
+    grade: 'A+', plain: 'Raster2d with an early-z check: each pixel is read first, and the atomic write is skipped where a sprite in front already owns it.',
+    why: 'Ablation: was the default until the first RTX 4090 run (10.3 ms GPU without early-z, 14.9 ms with). In 3D, early-z saves a 64-bit write; in 2D the write is one 32-bit atomicMax, and the read before it costs about as much (on D3D12 an atomicLoad is itself an atomic). It can only pay with heavy overlap, as when zoomed in.',
     needs: 'WebGPU', simLbl: 'C Cmds + WGSL', apiLbl: 'Raw WebGPU', bytesPerObj: 0, fixedBytes: 320, drawLbl: '1 dispatch + HW + resolve', bodyBytes: 16, bufBytes: 8,
-    desc: 'Ablation: Raster2d with the atomicLoad pre-check removed, so every covered pixel issues an atomicMax.'
+    desc: 'Ablation: Raster2d plus an atomicLoad pre-check on every covered pixel (inline compute raster and the hardware fragment shader), skipping the atomicMax where the pixel already holds a higher index. Kept to measure whether early-z ever pays in 2D.'
   },
   {
     id: 'raster_allsw', tier: 'raster', gpuMade: true, raster: true, short: 'Raster2d − HW', tag: 'ablation', name: 'Raster2d with no hardware hand-off',
@@ -587,6 +588,7 @@ const HUD_HELP = [
   ['CPU sim', 'CPU time spent moving the sprites each frame (JavaScript or C/wasm, plus copying into PixiJS objects). Near zero when the GPU moves them.'],
   ['CPU sync / upload', 'CPU time spent handing data to the GPU: the per-sprite records, or only the 320-byte command packet.'],
   ['CPU render submit', 'CPU time spent recording and submitting the GPU commands (for PixiJS, also walking its scene and packing its buffers; for Canvas 2D, all the fillRect calls).'],
+  ['GPU by pass', 'Raster2d versions only: the GPU time split into its passes. raster = clear the pixels, move every sprite and draw the small ones in compute; hw = big sprites as triangles; res = turn indices into colours (mat = shade materials). Shows where the time goes before anything is changed.'],
   ['GPU pass time', 'Time the GPU spends on the version\'s work, measured by the GPU\'s own clock (timestamp queries). "n/a" where the browser does not expose timestamp-query, and for PixiJS and Canvas 2D, which draw outside this page\'s GPU device.'],
   ['CPU→GPU copy', 'Bytes sent to the GPU per frame, and the bandwidth that takes at the current fps. "0-copy" means only the small command packet.'],
   ['Visible / draws', 'Sprites drawn after culling and the share culled. Raster2d adds HW = big sprites handed to the hardware triangle rasterizer, and no EZ / no HW for the ablations.'],
@@ -621,7 +623,7 @@ const GLOSSARY = [
   ['Compute rasterizer', 'Working out which pixels a shape covers in a compute shader instead of the GPU\'s triangle hardware. It wins for shapes of a few pixels, where the hardware\'s cost per triangle dominates.'],
   ['Sprite-index pixels', 'Raster2d\'s pixel buffer holds the index + 1 of the top sprite, not a colour. atomicMax keeps the highest index, which is exactly painter\'s order, and the colour is recomputed from the index at the end. 32 bits are enough, so no optional GPU feature is needed.'],
   ['Atomic', 'A memory update no other thread can tear. Raster2d keeps the top sprite per pixel with a 32-bit atomicMax.'],
-  ['Early-z (Raster2d)', 'Reading the pixel first and skipping the atomic write when a sprite in front already owns it.'],
+  ['Early-z (Raster2d)', 'Reading the pixel first and skipping the atomic write when a sprite in front already owns it. Off in Raster2d (it cost more than it saved on the first real GPU run); on in Raster2d + EZ.'],
   ['Hardware hand-off', 'Raster2d sends sprites bigger than 64 px² to the triangle hardware, whose fragment shader writes the same atomicMax into the same pixel buffer.'],
   ['Procedural attributes', 'Size, spin, phase and colour are recomputed from the sprite\'s index with a hash every frame instead of being stored, so the GPU-created versions store only 16 B per sprite (position and velocity).'],
   ['Per-buffer limit', 'WebGPU caps the size of one buffer (often 2 GiB on desktop GPUs), not total GPU memory. Position and velocity sit in two 8 B arrays, so one buffer holds 8 B per sprite: 256M sprites fit in 2 GiB.'],
@@ -640,7 +642,7 @@ const MAP_3D_2D = [
   ['Fewer vertices', 'A cube drawn as a 7-vertex hexagon instead of a 24-vertex box.', 'Already minimal: a square is a 4-vertex strip with no index buffer. The 2D saving here is dropping blending for a depth test.', 'ultra vs ultra_blend'],
   ['Procedural attributes', '24 B of moving state; size, spin, axis and colour from a hash.', '16 B of moving state (position, velocity); size, spin, phase and colour from a hash.', 'ultra, raster'],
   ['Compute rasterizer', '64-bit atomicMax packs exact depth and colour; 32-bit fallback quantizes both.', 'Gets stronger: 32 bits hold the top sprite\'s index, which is exact painter\'s order. Colour is recomputed from the index at the end. No optional feature, identical on every GPU.', 'raster'],
-  ['Early-z in the rasterizer', 'A separate per-pixel depth hint buffer.', 'No extra buffer: read the pixel itself; the key is the order.', 'raster vs raster_noez'],
+  ['Early-z in the rasterizer', 'A separate per-pixel depth hint buffer skips 64-bit writes behind nearer cubes.', 'Dropped: the write is one 32-bit atomicMax, and reading the pixel first costs about as much (on the RTX 4090, 10.3 ms without early-z against 14.9 ms with). Kept as an ablation.', 'raster vs raster_ez'],
   ['Big shapes to hardware', 'Cooperative pass for mid-size cubes; big ones drawn as hexagons and merged by a resolve pass.', 'Big sprites go to triangles whose fragment shader does the same atomicMax into the same buffer: no merge.', 'raster vs raster_allsw'],
   ['Per-pixel materials', 'Raster resolves the colour already packed in each pixel.', 'Pixels hold the sprite index, so the resolve is a visibility buffer: Matter Lab materials (colour, normals, roughness, glow) are shaded once per screen pixel, never for hidden sprites.', 'raster vs raster_mat']
 ];
@@ -650,9 +652,9 @@ const RESULT_FIELDS = {
   frames: 'frames measured', fps: 'frames shown per second (capped by the display refresh)', frameP50: 'median time between frames, ms', frameP95: '95th-percentile time between frames, ms',
   cpu: 'CPU ms per frame (sim + sync + render)', cpuP50: 'median CPU ms per frame', cpuP95: '95th-percentile CPU ms per frame',
   sim: 'CPU ms moving the sprites', sync: 'CPU ms handing data to the GPU', render: 'CPU ms recording and submitting draw commands',
-  gpu: 'GPU ms per frame from timestamp queries (null where unavailable)', uploadMB: 'MiB sent CPU to GPU per frame (engines: estimated from their vertex format)', uploadGBs: 'GB/s that upload needs at the measured fps',
+  gpu: 'GPU ms per frame from timestamp queries (null where unavailable)', gpuPasses: 'Raster2d versions: GPU ms per pass ({ raster: clear + move + small-sprite compute raster, hardware: big sprites as triangles, resolve or materials: indices to colours }), null elsewhere', uploadMB: 'MiB sent CPU to GPU per frame (engines: estimated from their vertex format)', uploadGBs: 'GB/s that upload needs at the measured fps',
   drawn: 'sprites drawn after culling (hybrid and GPU-created versions)', hardware: 'Raster2d: big sprites handed to the hardware triangle rasterizer',
-  earlyZ: 'Raster2d early-z on or off', bodyBytes: 'bytes of state stored per sprite on the GPU', count: 'sprites in the scene'
+  earlyZ: 'Raster2d early-z on or off (on only in Raster2d + EZ)', bodyBytes: 'bytes of state stored per sprite on the GPU', count: 'sprites in the scene'
 };
 const AGENT_NOTE = 'For agents and scripts: in this page, window.__bench.describe() returns everything in this guide as JSON (groups, versions with grades, the 3D → 2D map, options, live-panel fields, result fields, terms, test hooks), window.__bench.modes() lists the versions with what this device can run, and window.__bench.results holds the last run. Version ids are stable. In the repository, AGENTS.md is the entry point, and the MODES array in src/index.html is the source of truth for Resident2d versions and grades (reference/Resident3d/src/index.html for Resident3d).';
 const HOOKS = {
@@ -666,7 +668,7 @@ const HOOKS = {
   'results': 'the last finished run, with fields explained (same as Copy JSON)',
   'report()': 'the last run as the Markdown report',
   'info()': 'device features and limits as granted, sprite ceilings',
-  'debug()': 'the active version\'s latest GPU stats: drawn, hardware sprites, GPU ms',
+  'debug()': 'the active version\'s latest GPU stats: drawn, hardware sprites, GPU ms, and for Raster2d versions gpuPasses (GPU ms per pass)',
   'snap(type)': 'read back the current frame as a data URL',
   'pause(on)': 'freeze the animation (render the identical frame in two versions)',
   'zoom(on)': 'the Zoom In camera',
@@ -1244,18 +1246,21 @@ function getDepth(w, h) {
 }
 
 // Timestamps + counters read back without stalling: a small pool of mappable buffers
-function makeReadback(device) {
-  const qs = hasTS ? device.createQuerySet({ type: 'timestamp', count: 2 }) : null;
-  const resolve = hasTS ? device.createBuffer({ size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }) : null;
-  const pool = [0, 1, 2, 3].map(() => ({ buf: device.createBuffer({ size: 48, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }), busy: false }));
-  const R = { qs, gpuMs: null, args: null, gpuSamples: [] };
+// names: optional per-pass labels; pass j writes timestamps 2j and 2j+1 (R.pass(j)) and its GPU ms lands in R.passMs[j]
+function makeReadback(device, names = null) {
+  const nq = names ? names.length * 2 : 2, tb = nq * 8;
+  const qs = hasTS ? device.createQuerySet({ type: 'timestamp', count: nq }) : null;
+  const resolve = hasTS ? device.createBuffer({ size: tb, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }) : null;
+  const pool = [0, 1, 2, 3].map(() => ({ buf: device.createBuffer({ size: tb + 32, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }), busy: false }));
+  const R = { qs, names, gpuMs: null, passMs: null, passSamples: names ? names.map(() => []) : null, args: null, gpuSamples: [] };
+  R.pass = j => qs ? { querySet: qs, beginningOfPassWriteIndex: 2 * j, endOfPassWriteIndex: 2 * j + 1 } : undefined;
   R.passTS = (begin) => qs ? (begin ? { querySet: qs, beginningOfPassWriteIndex: 0 } : { querySet: qs, endOfPassWriteIndex: 1 }) : undefined;
   R.passTSBoth = () => qs ? { querySet: qs, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 } : undefined;
   R.encode = (enc, argsBuf) => {
     const slot = pool.find(s => !s.busy);
     if (!slot) return null;
-    if (qs) { enc.resolveQuerySet(qs, 0, 2, resolve, 0); enc.copyBufferToBuffer(resolve, 0, slot.buf, 0, 16); }
-    if (argsBuf) enc.copyBufferToBuffer(argsBuf, 0, slot.buf, 16, 32);
+    if (qs) { enc.resolveQuerySet(qs, 0, nq, resolve, 0); enc.copyBufferToBuffer(resolve, 0, slot.buf, 0, tb); }
+    if (argsBuf) enc.copyBufferToBuffer(argsBuf, 0, slot.buf, tb, 32);
     slot.busy = true;
     return slot;
   };
@@ -1264,11 +1269,14 @@ function makeReadback(device) {
     slot.buf.mapAsync(GPUMapMode.READ).then(() => {
       const ab = slot.buf.getMappedRange();
       if (qs) {
-        const t = new BigUint64Array(ab, 0, 2);
-        const ms = Number(t[1] - t[0]) / 1e6;
-        if (ms > 0 && ms < 10000) { R.gpuMs = ms; R.gpuSamples.push(ms); }
+        const t = new BigUint64Array(ab, 0, nq);
+        const ms = Number(t[nq - 1] - t[0]) / 1e6;
+        if (ms > 0 && ms < 10000) {
+          R.gpuMs = ms; R.gpuSamples.push(ms);
+          if (names) { R.passMs = names.map((_, j) => Math.max(0, Number(t[2 * j + 1] - t[2 * j]) / 1e6)); R.passMs.forEach((v, j) => R.passSamples[j].push(v)); }
+        }
       }
-      R.args = Array.from(new Uint32Array(ab, 16, 8));
+      R.args = Array.from(new Uint32Array(ab, tb, 8));
       slot.buf.unmap(); slot.busy = false;
     }).catch(() => { slot.busy = false; });
   };
@@ -1547,7 +1555,7 @@ async function ultraPath(n, variant) {
 // ======================================================================================
 async function rasterPath(n, variant) {
   const { device } = await getGPU();
-  const ez = variant !== 'raster_noez', allsw = variant === 'raster_allsw';
+  const ez = variant === 'raster_ez', allsw = variant === 'raster_allsw';
   const cmdBuf = mkBuf(device, cmdBytes, BU().UNIFORM | BU().COPY_DST, 'cmd');
   const { pos, vel } = genScene(device, n, cmdBuf);
   const list = mkBuf(device, allsw ? 16 : Math.min(n, 1 << 24) * 4, BU().STORAGE, 'hw-list');
@@ -1559,7 +1567,7 @@ async function rasterPath(n, variant) {
   const mat = variant === 'raster_mat' ? await getMaterials(device) : null;
   const res = mat ? renderPipe('rmat', RASTER_MAT_WGSL, { depth: false, vsEntry: 'vsFull', fsEntry: 'fsMat' })
     : renderPipe('rres', RASTER_RESOLVE_WGSL, { depth: false, vsEntry: 'vsFull', fsEntry: 'fsResolve' });
-  const RB = makeReadback(device);
+  const RB = makeReadback(device, allsw ? ['raster', mat ? 'materials' : 'resolve'] : ['raster', 'hardware', mat ? 'materials' : 'resolve']);
   let pix = null, pw = 0, ph = 0, cb, clb, hb, rb, clrDisp;
   const [dx, dy] = dispatchSize(n);
   function ensurePix(w, h) {
@@ -1587,17 +1595,17 @@ async function rasterPath(n, variant) {
       const t2 = performance.now();
       const enc = device.createCommandEncoder();
       enc.clearBuffer(args, 4, 16);
-      const cp = enc.beginComputePass({ timestampWrites: RB.passTS(true) });
+      const cp = enc.beginComputePass({ timestampWrites: RB.pass(0) });
       cp.setPipeline(clr); cp.setBindGroup(0, clb); cp.dispatchWorkgroups(...clrDisp);
       cp.setPipeline(comp); cp.setBindGroup(0, cb); cp.dispatchWorkgroups(dx, dy);
       cp.end();
       if (!allsw) {
-        const hp = enc.beginRenderPass({ colorAttachments: [], depthStencilAttachment: { view: getDepth(v.W, v.H).createView(), depthLoadOp: 'clear', depthStoreOp: 'discard', depthClearValue: 0 } });
+        const hp = enc.beginRenderPass({ colorAttachments: [], depthStencilAttachment: { view: getDepth(v.W, v.H).createView(), depthLoadOp: 'clear', depthStoreOp: 'discard', depthClearValue: 0 }, timestampWrites: RB.pass(1) });
         hp.setPipeline(hw); hp.setBindGroup(0, hb); hp.drawIndirect(args, 0); hp.end();
       }
       const rp = enc.beginRenderPass({
         colorAttachments: [{ view: gpu.ctx.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: BG[0], g: BG[1], b: BG[2], a: 1 } }],
-        timestampWrites: RB.passTS(false)
+        timestampWrites: RB.pass(allsw ? 1 : 2)
       });
       rp.setPipeline(res); rp.setBindGroup(0, rb); rp.draw(3); rp.end();
       const slot = RB.encode(enc, args);
@@ -1706,6 +1714,8 @@ function updateHUD() {
   $('h-sim').textContent = fmt(avg(live.cpu.map(c => c.sim)), 3) + ' ms';
   $('h-sync').textContent = fmt(avg(live.cpu.map(c => c.sync)), 3) + ' ms';
   $('h-render').textContent = fmt(avg(live.cpu.map(c => c.render)), 3) + ' ms';
+  const pm = passObj(cur?.RB, 'passMs');
+  $('h-pass').textContent = pm ? Object.entries(pm).map(([k, v]) => `${{ raster: 'raster', hardware: 'hw', resolve: 'res', materials: 'mat' }[k]} ${v == null ? '–' : fmt(v, 2)}`).join(' · ') : '–';
   $('h-gpu').textContent = !cur?.RB ? 'n/a (not our device)' : hasTS ? fmt(avg(live.gpu), 2) + ' ms' : 'n/a (no timestamp-query)';
   const up = cur?.upload || 0, fps = 1000 / f;
   $('h-bw').textContent = !cur ? '–' : up <= cmdBytes ? `0-copy (${up} B)` : `${fmt(up / 1048576, 1)} MiB · ${fmt(up * fps / 1e9, 2)} GB/s${curMode.tier === 'base' && curMode.id !== 'canvas' ? ' (est.)' : ''}`;
@@ -1817,6 +1827,12 @@ let running = false, stopReq = false, lastRun = null;
 const SUITES = { quick: [600, 1400], std: [1000, 2500], pub: [1500, 4000] };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
+// per-pass GPU ms as { name: ms } (Raster2d versions), from the latest frame or averaged samples
+function passObj(RB, key) {
+  if (!RB?.names) return null;
+  const v = key === 'passMs' ? RB.passMs : RB.passSamples.map(a => a.length ? avg(a) : null);
+  return v ? Object.fromEntries(RB.names.map((k, j) => [k, v[j] == null ? null : +v[j].toFixed(3)])) : null;
+}
 async function measureMode(m, n, warm, dur) {
   const base = { id: m.id, name: m.name, short: m.short, grade: m.grade, best: !!m.best, group: m.tier, plain: m.plain, count: n };
   const why = whyNot(m, n);
@@ -1824,7 +1840,7 @@ async function measureMode(m, n, warm, dur) {
   const ok = await setMode(m.id);
   if (!ok) return { ...base, skipped: ($('msg').textContent || 'failed to start').replace(/^.*?: /, '') };
   await sleep(warm);
-  if (cur?.RB) cur.RB.gpuSamples.length = 0;
+  if (cur?.RB) { cur.RB.gpuSamples.length = 0; cur.RB.passSamples?.forEach(a => a.length = 0); }
   measuring = { samples: [] };
   await sleep(dur);
   const S = measuring.samples; measuring = null;
@@ -1837,7 +1853,7 @@ async function measureMode(m, n, warm, dur) {
     ...base, frames: S.length, fps, frameP50: pct(iv, 0.5), frameP95: pct(iv, 0.95),
     cpu: avg(cpu), cpuP50: pct(cpu, 0.5), cpuP95: pct(cpu, 0.95),
     sim: avg(S.map(s => s.sim)), sync: avg(S.map(s => s.sync)), render: avg(S.map(s => s.render)),
-    gpu: g.length ? avg(g) : null, uploadMB: up / 1048576, uploadGBs: up * fps / 1e9,
+    gpu: g.length ? avg(g) : null, gpuPasses: passObj(cur?.RB, 'avg'), uploadMB: up / 1048576, uploadGBs: up * fps / 1e9,
     drawn: d ? d.drawn : null, hardware: d && cur.raster ? d.hw : null,
     earlyZ: cur?.raster ? cur.ez : null, bodyBytes: m.bodyBytes || (m.tier === 'gpu' ? 16 : null)
   };
@@ -1902,13 +1918,13 @@ function drawResults(out, n, done) {
   $('headline').textContent = done ? `${fmtN(n)} sprites: ${bestG ? bestG.short + ' leads at ' + fmt(bestG.gpu) + ' ms GPU' : bestC.short + ' leads at ' + fmt(bestC.cpu) + ' ms CPU'}` : `Running… ${ok.length} of ${MODES.length}`;
   const pick = id => ok.find(r => r.id === id);
   const k = [];
-  const px = pick('pxpart'), pc = pick('pxc'), gc8 = pick('gc8'), hy = pick('hybrid'), ul = pick('ultra'), ub = pick('ultra_b2f'), ra = pick('raster'), rn = pick('raster_noez');
+  const px = pick('pxpart'), pc = pick('pxc'), gc8 = pick('gc8'), hy = pick('hybrid'), ul = pick('ultra'), ub = pick('ultra_b2f'), ra = pick('raster'), rn = pick('raster_ez');
   if (px && pc) k.push(['C/wasm inside PixiJS', fmt(px.cpu / pc.cpu, 1) + '×', 'CPU, Pixi Particles → Pixi + C']);
   if (px && gc8) k.push(['Raw WebGPU 8 B vs PixiJS', fmt(px.cpu / gc8.cpu, 1) + '×', 'CPU ms per frame']);
   if (hy) k.push(['GPU-resident CPU cost', fmt(hy.cpu, 3) + ' ms', 'Hybrid + Cull']);
   if (ul && ub && ul.gpu && ub.gpu) k.push(['Front-to-back early-z', fmt(ub.gpu / ul.gpu, 2) + '×', 'GPU, Ultra2d − F2B → Ultra2d']);
   if (ra && ul && ra.gpu && ul.gpu) k.push(['Raster2d vs Ultra2d', fmt(ul.gpu / ra.gpu, 2) + '×', 'GPU ms per frame']);
-  if (ra && rn && ra.gpu && rn.gpu) k.push(['Raster2d early-z', fmt(rn.gpu / ra.gpu, 2) + '×', 'GPU, no EZ → EZ']);
+  if (ra && rn && ra.gpu && rn.gpu) k.push(['Raster2d early-z', fmt(rn.gpu / ra.gpu, 2) + '×', 'GPU, Raster2d + EZ ÷ Raster2d (above 1 = early-z costs)']);
   $('kpis').style.display = k.length ? 'grid' : 'none';
   $('kpis').innerHTML = k.map(([l, v, s]) => `<div class="kpi"><div class="kl">${esc(l)}</div><div class="kv">${esc(v)}</div><div class="ks">${esc(s)}</div></div>`).join('');
 }
@@ -1992,7 +2008,7 @@ window.__bench = {
   count: n => { if (!COUNTS.includes(n)) return false; N = n; $('count').value = String(n); renderModeButtons(); return true; },
   setMode, bench: runSuite, pause: on => { paused = !!on; }, zoom: on => setZoom(on),
   camera: c => { cam = { ...cam, ...c }; return { ...cam }; }, pulse: () => $('btn-pulse').click(),
-  debug: () => ({ mode: curMode?.id, count: N, gpuMs: cur?.RB?.gpuMs ?? null, args: cur?.RB?.args ?? null, ...(drawnOf(cur) || {}) }),
+  debug: () => ({ mode: curMode?.id, count: N, gpuMs: cur?.RB?.gpuMs ?? null, gpuPasses: passObj(cur?.RB, 'passMs'), args: cur?.RB?.args ?? null, ...(drawnOf(cur) || {}) }),
   snap: (type = 'image/png') => {
     if (!cur) return null;
     if (cur.snap) { cur.frame(t, 0); return cur.snap(type); }

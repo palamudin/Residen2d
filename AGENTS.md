@@ -48,7 +48,7 @@ The rule that makes it work: **draw order = sprite index** (a higher index is on
 | **Fewer vertices** | A cube drawn as a 7-vertex hexagon instead of a 24-vertex box. | Already minimal: a square is a 4-vertex strip with no index buffer. The 2D saving here is dropping blending for a depth test. | `ultra vs ultra_blend` |
 | **Procedural attributes** | 24 B of moving state; size, spin, axis and colour from a hash. | 16 B of moving state (position, velocity); size, spin, phase and colour from a hash. | `ultra, raster` |
 | **Compute rasterizer** | 64-bit atomicMax packs exact depth and colour; 32-bit fallback quantizes both. | Gets stronger: 32 bits hold the top sprite's index, which is exact painter's order. Colour is recomputed from the index at the end. No optional feature, identical on every GPU. | `raster` |
-| **Early-z in the rasterizer** | A separate per-pixel depth hint buffer. | No extra buffer: read the pixel itself; the key is the order. | `raster vs raster_noez` |
+| **Early-z in the rasterizer** | A separate per-pixel depth hint buffer skips 64-bit writes behind nearer cubes. | Dropped: the write is one 32-bit atomicMax, and reading the pixel first costs about as much (on the RTX 4090, 10.3 ms without early-z against 14.9 ms with). Kept as an ablation. | `raster vs raster_ez` |
 | **Big shapes to hardware** | Cooperative pass for mid-size cubes; big ones drawn as hexagons and merged by a resolve pass. | Big sprites go to triangles whose fragment shader does the same atomicMax into the same buffer: no merge. | `raster vs raster_allsw` |
 | **Per-pixel materials** | Raster resolves the colour already packed in each pixel. | Pixels hold the sprite index, so the resolve is a visibility buffer: Matter Lab materials (colour, normals, roughness, glow) are shaded once per screen pixel, never for hidden sprites. | `raster vs raster_mat` |
 
@@ -74,8 +74,8 @@ The rule that makes it work: **draw order = sprite index** (a higher index is on
 | **A★** | 4. Resident Ultra2d | Ultra2d | `ultra` | Everything on the GPU from the start: no sprite data is ever uploaded. Visible sprites are drawn front to back, so the depth test throws away the hidden pixels before they are coloured. Stores only position and velocity; size, spin and colour are recomputed. | Best of group 4: no upload ever, a 4-byte index per visible sprite instead of a 16-byte record, and almost no overdraw in a dense disk. Needs: WebGPU. |
 | **A-** | 4. Resident Ultra2d | Ultra2d − F2B | `ultra_b2f` | Ultra2d drawing in the natural order, back to front: every sprite's pixels are coloured, then painted over by the ones in front. | Ablation: the gap to Ultra2d is what front-to-back early-z buys. It grows with overlap (more sprites per pixel). Needs: WebGPU. |
 | **A-** | 4. Resident Ultra2d | Ultra2d Blend | `ultra_blend` | Ultra2d drawn the way 2D engines draw: every sprite back to front, in order, with alpha blending and no depth buffer. | Ablation: the gap to Ultra2d is what swapping blending for a depth test buys. Blending reads and writes every covered pixel of every sprite. Needs: WebGPU. |
-| **S★** | 5. Resident Raster2d | Raster2d | `raster` | Small sprites skip the triangle hardware: a compute shader works out their pixels itself, and each pixel keeps the index of the top sprite with one 32-bit atomic. The colour is looked up from that index at the end. Only big sprites use triangles. | Expected best overall: one pass, 16 B per sprite, and a sprite of a few pixels costs a few atomics instead of two triangles. Works on every WebGPU GPU: no 64-bit atomics needed. Needs: WebGPU. |
-| **A+** | 5. Resident Raster2d | Raster2d − EZ | `raster_noez` | Raster2d without the early-z check: every covered pixel of every sprite does an atomic write, even where a sprite in front already owns it. | Ablation: the gap to Raster2d is what early-z buys. It grows with overlap. Needs: WebGPU. |
+| **S★** | 5. Resident Raster2d | Raster2d | `raster` | Small sprites skip the triangle hardware: a compute shader works out their pixels itself, and each pixel keeps the index of the top sprite with one 32-bit atomic. The colour is looked up from that index at the end. Only big sprites use triangles. | Expected best overall: one pass, 16 B per sprite, and a sprite of a few pixels costs a few atomics instead of two triangles. Works on every WebGPU GPU: no 64-bit atomics needed. No early-z: in 2D it costs more than it saves (see Raster2d + EZ). Needs: WebGPU. |
+| **A+** | 5. Resident Raster2d | Raster2d + EZ | `raster_ez` | Raster2d with an early-z check: each pixel is read first, and the atomic write is skipped where a sprite in front already owns it. | Ablation: was the default until the first RTX 4090 run (10.3 ms GPU without early-z, 14.9 ms with). In 3D, early-z saves a 64-bit write; in 2D the write is one 32-bit atomicMax, and the read before it costs about as much (on D3D12 an atomicLoad is itself an atomic). It can only pay with heavy overlap, as when zoomed in. Needs: WebGPU. |
 | **A+** | 5. Resident Raster2d | Raster2d − HW | `raster_allsw` | Raster2d drawing every sprite in the compute shader, however big, with no hand-off of big sprites to the triangle hardware. | Ablation: the same as Raster2d in the default view (every sprite is small); zoomed in, one thread per big sprite stalls its neighbours, and the gap is what the hardware hand-off buys. Needs: WebGPU. |
 | **S-** | 5. Resident Raster2d | Raster2d + Matter | `raster_mat` | Raster2d, then every screen pixel is shaded with a real material baked by Matter Lab Studio (granite, basalt, porphyry or glowing lava): colour, surface bumps, roughness and glow, lit by a moving light. Each pixel already knows which sprite won it, so the material is worked out once per screen pixel, never for hidden sprites. | Raster2d plus a fixed cost per screen pixel: the gap to Raster2d should stay flat as the sprite count grows (1M or 256M sprites cost the same to shade). Needs: WebGPU. |
 
@@ -93,7 +93,7 @@ The rule that makes it work: **draw order = sprite index** (a higher index is on
 | `results` | the last finished run, with fields explained (same as Copy JSON) |
 | `report()` | the last run as the Markdown report |
 | `info()` | device features and limits as granted, sprite ceilings |
-| `debug()` | the active version's latest GPU stats: drawn, hardware sprites, GPU ms |
+| `debug()` | the active version's latest GPU stats: drawn, hardware sprites, GPU ms, and for Raster2d versions `gpuPasses` (GPU ms per pass: raster, hardware, resolve or materials) |
 | `snap(type)` | read back the current frame as a data URL |
 | `pause(on)` | freeze the animation (render the identical frame in two versions) |
 | `zoom(on)` | the Zoom In camera |
@@ -128,7 +128,8 @@ Playwright: serve with `python3 serve.py 8091`, open `http://localhost:8091/`, a
 | `uploadGBs` | GB/s that upload needs at the measured fps |
 | `drawn` | sprites drawn after culling (hybrid and GPU-created versions) |
 | `hardware` | Raster2d: big sprites handed to the hardware triangle rasterizer |
-| `earlyZ` | Raster2d early-z on or off |
+| `gpuPasses` | Raster2d versions: GPU ms per pass ({ raster: clear + move + small-sprite compute raster, hardware: big sprites as triangles, resolve or materials: indices to colours }), null elsewhere |
+| `earlyZ` | Raster2d early-z on or off (on only in Raster2d + EZ) |
 | `bodyBytes` | bytes of state stored per sprite on the GPU |
 | `count` | sprites in the scene |
 
