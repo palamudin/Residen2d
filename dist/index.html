@@ -1177,7 +1177,10 @@ async function getMaterials(device) {
   if (materials) return materials;
   const levels = Math.log2(MAT_SIZE) + 1;
   const load = async (key, format) => {
-    const blob = await (await fetch('data:image/webp;base64,' + MAT_SRC[key])).blob();
+    // Decode the inlined base64 ourselves: fetch('data:...') is blocked where connect-src is strict (artifact host)
+    const bin = atob(MAT_SRC[key]), bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const blob = new Blob([bytes], { type: 'image/webp' });
     const strip = await createImageBitmap(blob, { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
     const tex = device.createTexture({ size: [MAT_SIZE, MAT_SIZE, MAT_LAYERS], format, mipLevelCount: levels,
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT, label: 'mat-' + key });
