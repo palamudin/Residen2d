@@ -1,0 +1,3 @@
+[submodule "reference/Resident3d"]
+	path = reference/Resident3d
+	url = https://github.com/palamudin/Resident3d

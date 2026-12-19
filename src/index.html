@@ -1,0 +1,2018 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Resident2d: PixiJS vs C/Wasm vs GPU-Resident WebGPU, up to 256M Sprites</title>
+<meta name="claude:search" content="A browser 2D graphics benchmark: one scene of up to 256 million spinning coloured squares orbiting in a disk, drawn by 16 graded renderers from Canvas 2D and PixiJS to a WebGPU compute rasterizer. Pick a version, run the benchmark and compare CPU, GPU and fps bars. Dark stage with a live stats panel, version buttons with grade chips and a guide below.">
+<meta name="description" content="Resident2d, the 2D twin of Resident3d: one scene of orbiting, spinning sprites drawn by 16 graded versions in 5 groups, from Canvas 2D and PixiJS through C/Wasm SIMD128, GPU-resident WebGPU compute with indirect viewport culling and front-to-back early-z, to a compute rasterizer whose 32-bit pixels store the winning sprite's index. Every version and option is explained on the page; window.__bench.describe() returns the same as JSON.">
+<link rel="preconnect" href="https://fonts.googleapis.com" crossorigin>
+<link crossorigin="anonymous" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet">
+<script type="importmap">
+{
+  "imports": {
+    "pixi.js": "https://cdn.jsdelivr.net/npm/pixi.js@8.24.0/dist/pixi.min.mjs"
+  }
+}
+</script>
+<style>
+/* Shared look with Resident3d (reference/Resident3d/src/index.html) */
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#f7f9f8, #090b0e);
+  --surf: light-dark(#ffffff, #10141a);
+  --panel: light-dark(#eef3f0, #151a22);
+  --ink: light-dark(#0c1116, #f1f5f9);
+  --mute: light-dark(#4e5d6c, #94a3b8);
+  --line: light-dark(#d6dfd9, #242c38);
+  --accent: light-dark(#059669, #34d399);
+  --accent-bg: light-dark(#d1fae5, rgba(52, 211, 153, 0.14));
+  --accent-ink: light-dark(#064e3b, #6ee7b7);
+  --c-sim: #38bdf8;
+  --c-sync: #34d399;
+  --c-rend: #f59e0b;
+  --c-gpu: #fb7185;
+  --track: light-dark(rgba(12, 17, 22, 0.08), rgba(255, 255, 255, 0.08));
+  --shadow: light-dark(0 1px 3px rgba(0,0,0,0.05), 0 2px 10px rgba(0,0,0,0.35));
+}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+
+* { box-sizing: border-box; min-width: 0; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 15px/1.55 Inter, system-ui, -apple-system, sans-serif;
+  overflow-x: clip;
+  -webkit-font-smoothing: antialiased;
+}
+h1, h2, h3, .big { font-family: "Space Grotesk", Inter, sans-serif; }
+.mono { font-family: "JetBrains Mono", ui-monospace, monospace; font-variant-numeric: tabular-nums; }
+.wrap { max-width: 1320px; margin: 0 auto; padding: 0 clamp(16px, 2.6vw, 32px); }
+
+/* Header */
+header { padding: 22px 0 16px; border-bottom: 1px solid var(--line); }
+.top-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 16px; }
+h1 { font-size: clamp(24px, 3.4vw, 40px); line-height: 1.08; margin: 0 0 8px; font-weight: 700; letter-spacing: -0.02em; }
+header p { margin: 0; color: var(--mute); max-width: 78ch; font-size: 14.5px; }
+.env-pills { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 5px 10px; border-radius: 6px; font-size: 12px; font-weight: 600;
+  background: var(--panel); border: 1px solid var(--line); color: var(--mute);
+}
+.pill.ok { color: var(--accent-ink); background: var(--accent-bg); border-color: color-mix(in srgb, var(--accent) 35%, transparent); }
+.pill i { width: 7px; height: 7px; border-radius: 50%; background: currentColor; display: inline-block; }
+
+/* Stage */
+#stage {
+  position: relative;
+  height: min(62vh, 640px);
+  min-height: 390px;
+  background: #0b0b10;
+  overflow: hidden;
+  user-select: none;
+  touch-action: none;
+  cursor: grab;
+}
+#stage:active { cursor: grabbing; }
+#stage > canvas.scene-cv { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+
+/* Telemetry HUD */
+#hud {
+  position: absolute; left: 14px; top: 14px; z-index: 3;
+  background: rgba(10, 13, 18, 0.78);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #e2e8f0;
+  padding: 12px 14px;
+  border-radius: 10px;
+  width: 274px;
+  pointer-events: none;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.hud-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+#h-fps { font: 700 28px/1 "Space Grotesk", sans-serif; color: #34d399; font-variant-numeric: tabular-nums; }
+#h-frame { font: 600 13px/1 "JetBrains Mono", monospace; color: #94a3b8; }
+#hud .r { display: flex; justify-content: space-between; gap: 10px; padding: 1.5px 0; }
+#hud .r span:last-child { font-family: "JetBrains Mono", monospace; font-variant-numeric: tabular-nums; color: #f8fafc; }
+#hud .dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 6px; vertical-align: middle; }
+#hud .sep { height: 1px; background: rgba(255, 255, 255, 0.1); margin: 6px 0; }
+#spark { width: 100%; height: 42px; display: block; margin-top: 7px; border-radius: 4px; background: rgba(0, 0, 0, 0.35); }
+.spark-cap { display: flex; justify-content: space-between; font-size: 10.5px; color: #94a3b8; margin-top: 3px; }
+
+/* Stage Quick Tools */
+#stage-tools {
+  position: absolute; right: 14px; top: 14px; z-index: 3;
+  display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; max-width: calc(100% - 310px);
+}
+.sbtn {
+  font: 600 12.5px/1 Inter, sans-serif;
+  min-height: 34px; padding: 0 11px; border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(10, 13, 18, 0.74);
+  backdrop-filter: blur(8px);
+  color: #f1f5f9; cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, transform 0.08s;
+}
+.sbtn:hover:not(:disabled) { background: rgba(24, 30, 42, 0.9); border-color: rgba(255, 255, 255, 0.32); }
+.sbtn:active:not(:disabled) { transform: translateY(1px); }
+.sbtn[aria-pressed="true"] { background: #34d399; color: #062218; border-color: #34d399; }
+#stage-hint {
+  position: absolute; right: 14px; bottom: 12px; z-index: 2;
+  font-size: 11.5px; color: rgba(226, 232, 240, 0.65);
+  pointer-events: none; text-shadow: 0 1px 2px #000;
+}
+#msg {
+  position: absolute; left: 14px; bottom: 12px; right: 260px; z-index: 3;
+  color: #eafff2; font-size: 13.5px; font-weight: 500;
+  text-shadow: 0 1px 3px rgba(0,0,0,0.9); pointer-events: none;
+}
+@media (max-width: 700px) {
+  #hud { width: 220px; padding: 9px 10px; font-size: 11.5px; }
+  #stage-tools { max-width: calc(100% - 244px); }
+  #stage-hint { display: none; }
+}
+
+/* Control Deck */
+.deck {
+  background: var(--surf);
+  border-bottom: 1px solid var(--line);
+  padding: 14px 0;
+  box-shadow: var(--shadow);
+}
+.tier-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(232px, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.tier {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 8px 10px;
+}
+.tier-lbl {
+  font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em;
+  color: var(--mute); margin-bottom: 6px; display: flex; justify-content: space-between; gap: 8px;
+}
+.tier-lbl span:last-child { white-space: nowrap; }
+.seg { display: flex; flex-wrap: wrap; gap: 5px; }
+button, select {
+  font: 600 13.5px/1 Inter, sans-serif;
+  min-height: 38px; padding: 0 12px;
+  border-radius: 7px; border: 1px solid var(--line);
+  background: var(--surf); color: var(--ink);
+  cursor: pointer;
+  transition: background 0.14s, border-color 0.14s, color 0.14s;
+}
+button:hover:not(:disabled), select:hover:not(:disabled) { border-color: var(--mute); }
+button:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button:disabled, select:disabled { opacity: 0.42; cursor: not-allowed; }
+.seg button { min-height: 34px; padding: 0 10px; font-size: 12.5px; }
+.seg button[aria-pressed="true"] {
+  background: var(--ink); color: var(--bg); border-color: var(--ink);
+}
+.seg button .tag {
+  font-family: "JetBrains Mono", monospace; font-size: 10.5px; font-weight: 500;
+  opacity: 0.72; margin-left: 4px;
+}
+
+/* Grades: S fastest to F slowest, light chips with dark ink so they read on both themes */
+.gr {
+  display: inline-flex; align-items: center; justify-content: center; min-width: 24px; height: 18px; padding: 0 4px;
+  margin-right: 6px; border-radius: 4px; font: 700 11px/1 "JetBrains Mono", monospace; color: #0b0f14; background: var(--gc);
+  vertical-align: 1px; letter-spacing: 0;
+}
+.gr-S { --gc: #facc15; } .gr-A { --gc: #4ade80; } .gr-B { --gc: #2dd4bf; } .gr-C { --gc: #7dd3fc; }
+.gr-D { --gc: #c4b5fd; } .gr-E { --gc: #fdba74; } .gr-F { --gc: #fca5a5; }
+.tier-plain { font-size: 12px; color: var(--mute); margin: -2px 0 7px; line-height: 1.4; }
+.grade-legend { font-size: 12.5px; color: var(--mute); margin: 0 0 10px; line-height: 1.5; }
+.mode-info {
+  background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--gc, var(--accent));
+  border-radius: 8px; padding: 8px 12px; margin-bottom: 12px; font-size: 13.5px; line-height: 1.5;
+}
+.mode-info .mi-meta { font-family: "JetBrains Mono", monospace; font-size: 11.5px; color: var(--mute); margin-left: 6px; }
+.mode-info .mi-why { font-size: 12.5px; color: var(--mute); margin-top: 2px; }
+.ctrl-help { font-size: 12.5px; color: var(--mute); margin: 9px 0 0; line-height: 1.5; }
+.ctrl-help b { color: var(--ink); }
+.guide { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; margin-bottom: 32px; }
+@media (max-width: 760px) { .guide { grid-template-columns: minmax(0, 1fr); } }
+.guide .wide { grid-column: 1 / -1; }
+.guide dl { margin: 6px 0 0; display: grid; grid-template-columns: minmax(120px, max-content) 1fr; gap: 6px 14px; font-size: 13.5px; }
+.guide .wide dl { grid-template-columns: repeat(auto-fit, minmax(150px, max-content) minmax(220px, 1fr)); }
+.guide dt { font-weight: 600; }
+.guide #g-grades { grid-template-columns: max-content 1fr; }
+.guide dd { margin: 0; color: var(--mute); }
+@media (max-width: 700px) { .guide dl, .guide .wide dl { grid-template-columns: 1fr; } .guide dd { margin-bottom: 6px; } }
+
+.controls-bar {
+  display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+  padding-top: 10px; border-top: 1px solid var(--line);
+}
+.ctrl-group { display: inline-flex; align-items: center; gap: 6px; }
+.ctrl-group label { font-size: 12.5px; font-weight: 600; color: var(--mute); }
+.sp { flex: 1; }
+#run {
+  background: var(--accent); color: #041f16; border-color: transparent;
+  font-weight: 700; padding: 0 18px;
+}
+#run:hover:not(:disabled) { filter: brightness(1.07); }
+#stop {
+  background: #ef4444; color: #fff; border-color: transparent; display: none;
+}
+
+/* Results Section */
+#res { padding: 34px 0; border-bottom: 1px solid var(--line); }
+.cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.55fr); gap: 36px; align-items: start; }
+@media (max-width: 920px) { .cols { grid-template-columns: minmax(0, 1fr); } }
+
+.big { font-size: clamp(36px, 5.4vw, 68px); line-height: 1.02; font-weight: 700; color: var(--accent); letter-spacing: -0.02em; margin-bottom: 10px; }
+#sub { color: var(--mute); margin: 0 0 16px; font-size: 15px; line-height: 1.6; }
+
+.kpi-strip { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 16px 0; }
+.kpi { background: var(--surf); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+.kpi .kl { font-size: 11.5px; color: var(--mute); font-weight: 600; }
+.kpi .kv { font: 700 20px/1.2 "Space Grotesk", sans-serif; color: var(--ink); margin-top: 2px; }
+.kpi .ks { font-size: 11.5px; color: var(--mute); font-family: "JetBrains Mono", monospace; }
+
+.export-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.export-row button { min-height: 34px; font-size: 12.5px; padding: 0 11px; }
+
+h2 { font-size: clamp(19px, 2.3vw, 25px); line-height: 1.15; margin: 0 0 10px; letter-spacing: -0.01em; }
+.legend { display: flex; gap: 16px; flex-wrap: wrap; font-size: 12.5px; color: var(--mute); margin: 4px 0 14px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.legend span::before { content: ""; width: 10px; height: 10px; border-radius: 2px; background: var(--c); display: inline-block; }
+
+.rows { display: grid; gap: 10px; }
+.row { background: var(--surf); border: 1px solid var(--line); border-radius: 8px; padding: 9px 12px; }
+.row.skipped { opacity: 0.58; }
+.row .lab { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; font-size: 13.5px; margin-bottom: 5px; flex-wrap: wrap; }
+.row .rname { font-weight: 600; }
+.row .rmeta { font-family: "JetBrains Mono", monospace; font-size: 12px; color: var(--mute); }
+.badge-x {
+  display: inline-block; padding: 1px 6px; border-radius: 4px;
+  background: var(--accent-bg); color: var(--accent-ink);
+  font-family: "JetBrains Mono", monospace; font-size: 11.5px; font-weight: 600; margin-left: 6px;
+}
+.track { display: flex; height: 16px; background: var(--track); border-radius: 4px; overflow: hidden; }
+.track i { display: block; height: 100%; transition: width 0.25s ease; }
+.sub-metrics { display: flex; gap: 14px; flex-wrap: wrap; margin-top: 5px; font-size: 11.5px; color: var(--mute); font-family: "JetBrains Mono", monospace; }
+
+/* Scaling Sweep Chart */
+#sweep-box { margin-top: 28px; display: none; background: var(--surf); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
+#sweep-svg { width: 100%; height: auto; display: block; overflow: visible; }
+
+/* Architecture Matrix & Notes */
+.notes { padding: 34px 0 56px; }
+.table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--surf); margin-bottom: 32px; }
+table { width: 100%; border-collapse: collapse; font-size: 13.5px; text-align: left; }
+th, td { padding: 10px 13px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+td.desc-cell { white-space: normal; min-width: 420px; color: var(--mute); }
+td.desc-cell details { margin-top: 4px; font-size: 12.5px; }
+td.desc-cell summary { cursor: pointer; }
+th { background: var(--panel); font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--mute); font-weight: 700; }
+tr:last-child td { border-bottom: none; }
+tr.active-row { background: var(--accent-bg); }
+
+.g { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 20px; }
+.card { background: var(--surf); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
+.card h3 { font-size: 16px; margin: 0 0 6px; }
+.card p { margin: 0; color: var(--mute); font-size: 14px; }
+pre {
+  overflow-x: auto; background: var(--panel); border: 1px solid var(--line);
+  padding: 13px; border-radius: 8px; font: 12.5px/1.5 "JetBrains Mono", monospace;
+  max-height: 280px; margin-top: 20px;
+}
+.small { font-size: 12.5px; color: var(--mute); }
+#stage > canvas.c2d, #stage > canvas.pixi { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.sib { font-size: 13px; margin-top: 8px; }
+.sib a { color: var(--accent); font-weight: 600; }
+.map td { white-space: normal; vertical-align: top; }
+.map td:first-child { font-weight: 600; min-width: 200px; }
+.map td:nth-child(2), .map td:nth-child(3) { min-width: 260px; color: var(--mute); }
+.map td.gain { color: var(--accent-ink); }
+</style>
+</head>
+<body>
+
+<header class="wrap">
+  <div class="top-row">
+    <div>
+      <h1>Resident2d: PixiJS vs C/Wasm vs GPU-Resident WebGPU, up to 256M Sprites</h1>
+      <p>The 2D twin of <a href="https://github.com/palamudin/Resident3d">Resident3d</a>: the same five steps of savings, applied to flat sprites. One deterministic scene of orbiting, spinning squares, drawn by 16 versions in 5 groups, from Canvas 2D and PixiJS to a GPU compute rasterizer. Every button carries a <b>grade</b> (S fastest to F slowest) and <b>★</b> marks the best version of each group. Hover any button or option for what it does, or read the <a href="#guide">guide</a> and the <a href="#map">3D → 2D map</a> below.</p>
+      <p class="sib">Sibling page: <a href="https://github.com/palamudin/Resident3d">Resident3d (1M to 256M cubes)</a>, its own repository, kept here as reference/Resident3d</p>
+    </div>
+    <div class="env-pills">
+      <span class="pill" id="p-gpu"><i></i>WebGPU</span>
+      <span class="pill" id="p-ts"><i></i>GPU timer</span>
+      <span class="pill" id="p-pixi"><i></i>PixiJS</span>
+      <button id="theme-btn" style="min-height:30px;padding:0 10px;font-size:12px" title="Toggle light/dark theme">Theme: Auto</button>
+    </div>
+  </div>
+</header>
+
+<div id="stage">
+  <canvas id="cv" class="scene-cv"></canvas>
+  <div id="hud">
+    <div class="hud-head">
+      <b id="h-fps">–</b>
+      <span id="h-frame">– ms</span>
+    </div>
+    <div class="r"><span><i class="dot" style="background:var(--c-sim)"></i>CPU sim</span><span id="h-sim">–</span></div>
+    <div class="r"><span><i class="dot" style="background:var(--c-sync)"></i>CPU sync / upload</span><span id="h-sync">–</span></div>
+    <div class="r"><span><i class="dot" style="background:var(--c-rend)"></i>CPU render submit</span><span id="h-render">–</span></div>
+    <div class="r"><span><i class="dot" style="background:var(--c-gpu)"></i>GPU pass time</span><span id="h-gpu">–</span></div>
+    <div class="sep"></div>
+    <div class="r"><span>CPU→GPU copy</span><span id="h-bw">–</span></div>
+    <div class="r"><span>Visible / draws</span><span id="h-calls">–</span></div>
+    <div class="r"><span>Active path</span><span id="h-mode">–</span></div>
+    <canvas id="spark" width="246" height="42"></canvas>
+    <div class="spark-cap"><span>120-frame CPU / GPU ms</span><span>dashed = 16.7ms</span></div>
+  </div>
+
+  <div id="stage-tools">
+    <button class="sbtn" id="btn-zoom" aria-pressed="false" title="A camera zoomed 7× near the disk edge: most sprites fall outside the view (tests culling) and the rest get big (tests the hardware hand-off in Raster)">Zoom In (Cull Test)</button>
+    <button class="sbtn" id="btn-pulse" title="Inject a C-authored radial shockwave with a vortex (or Shift+Click on the disk)">⚡ Shockwave</button>
+    <button class="sbtn" id="btn-director" aria-pressed="false" title="Let the C/Wasm gameplay director spawn orbiting shockwaves on its own">C-Director: Off</button>
+  </div>
+
+  <div id="msg"></div>
+  <div id="stage-hint">Drag to pan · Scroll to zoom · Shift+Click to pulse a shockwave</div>
+</div>
+
+<div class="deck">
+  <div class="wrap">
+    <div class="tier-grid" id="tier-grid"></div>
+    <p class="grade-legend" id="grade-legend"></p>
+    <div class="mode-info" id="mode-info" aria-live="polite"></div>
+
+    <div class="controls-bar">
+      <div class="ctrl-group" title="How many sprites. Counts this GPU cannot hold in one buffer are greyed out.">
+        <label for="count">Objects</label>
+        <select id="count"></select>
+      </div>
+      <span class="sp"></span>
+      <div class="ctrl-group" title="How long each version is warmed up and measured; Scaling Sweep runs every count up to this GPU's ceiling">
+        <label for="suite">Suite</label>
+        <select id="suite">
+          <option value="quick">Quick (0.6s + 1.4s)</option>
+          <option value="std" selected>Standard (1.0s + 2.5s)</option>
+          <option value="pub">Publication (1.5s + 4.0s)</option>
+          <option value="sweep">Scaling Sweep (25k → 256M)</option>
+        </select>
+      </div>
+      <button id="run" title="Run every version that fits at this count, one after another">Run Benchmark</button>
+      <button id="stop">Stop</button>
+    </div>
+    <p class="ctrl-help" id="ctrl-help"></p>
+  </div>
+</div>
+
+<section id="res">
+  <div class="wrap cols">
+    <div>
+      <div class="big" id="headline">Ready to benchmark</div>
+      <p id="sub">Select an object count and run the suite. CPU ms/frame is measured around simulation, upload and command submission, uncapped by display vsync; GPU pass time uses hardware timestamp queries where the browser offers them.</p>
+      <div class="kpi-strip" id="kpis" style="display:none"></div>
+      <div class="export-row">
+        <button id="copy-json" disabled title="Full results with every field explained (about, fields, grades)">Copy JSON</button>
+        <button id="copy-md" disabled title="A self-describing report: environment, grades, every version's numbers and what it does">Copy Markdown Report</button>
+        <button id="dl-csv" disabled>Download CSV</button>
+      </div>
+      <p id="copied" class="small" style="margin:8px 0 0"></p>
+    </div>
+
+    <div>
+      <h2>CPU Frame Budget (ms / frame — lower is better)</h2>
+      <div class="legend">
+        <span style="--c:var(--c-sim)">Simulation</span>
+        <span style="--c:var(--c-sync)">Sync / Upload</span>
+        <span style="--c:var(--c-rend)">Render Submit</span>
+      </div>
+      <div class="rows" id="cpu">
+        <div class="row"><div class="lab"><span class="mute">No benchmark results yet: click "Run Benchmark" above or explore versions live.</span></div></div>
+      </div>
+      <h2 style="margin-top:26px">GPU Time (ms / frame — lower is better)</h2>
+      <p class="small" style="margin:0 0 10px">Timestamp queries from the start of the first GPU pass to the end of the last. Once CPU cost is near zero, this is the real frame budget. PixiJS and Canvas 2D draw outside our GPU device, so they have none.</p>
+      <div class="rows" id="gpuchart"><div class="row"><div class="lab"><span class="mute">Needs timestamp-query support and a WebGPU version.</span></div></div></div>
+      <h2 style="margin-top:26px">Display FPS</h2>
+      <div class="rows" id="fps"></div>
+      <div id="sweep-box">
+        <h2 style="margin-bottom:4px">Scaling Sweep (per count: fps · GPU ms)</h2>
+        <p class="small" style="margin:0 0 12px">Every version that fits at each count. Copy JSON holds every number.</p>
+        <div class="table-wrap" style="margin:0"><table id="sweep-table"></table></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="notes wrap">
+  <h2 id="map">How Resident3d's Savings Carry Over to 2D</h2>
+  <p class="small" style="margin:-4px 0 12px">Each row is one saving from the 3D page and what it becomes for flat sprites. In 2D most of them get stronger, because the draw order is known up front: a higher sprite index is always on top.</p>
+  <div class="table-wrap"><table class="map"><thead><tr><th>Saving</th><th>Resident3d (cubes)</th><th>Resident2d (sprites)</th><th>Version</th></tr></thead><tbody id="map-tbody"></tbody></table></div>
+
+  <h2>All 16 Versions: Grade, Technique &amp; Memory Traffic</h2>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Grade</th><th>Version · id</th><th>What it does</th><th>Sim Kernel</th><th>Renderer</th><th>Per-sprite record</th><th>Upload @ 1M / frame</th><th>Draw Submission</th></tr></thead>
+      <tbody id="arch-tbody"></tbody>
+    </table>
+  </div>
+
+  <h2 id="guide">Guide: What Everything on This Page Means</h2>
+  <div class="guide">
+    <div class="card"><h3>Grades</h3><p id="g-note" class="small" style="margin:0"></p><dl id="g-grades"></dl></div>
+    <div class="card"><h3>The live panel (top left of the scene)</h3><dl id="g-hud"></dl></div>
+    <div class="card wide"><h3>Options and buttons</h3><dl id="g-opts"></dl></div>
+    <div class="card wide"><h3>Terms</h3><dl id="g-terms"></dl></div>
+    <div class="card wide"><h3>For agents and scripts</h3><p id="g-agents"></p></div>
+  </div>
+
+  <h2 style="margin-top:28px">Environment</h2>
+  <p class="small" style="margin:0 0 -8px">What this browser and GPU offer. Paste it along with results: it explains which versions could run and why.</p>
+  <pre id="env"></pre>
+</section>
+<script type="module">
+{
+const WASM_B64 = "__SIM2D_WASM_BASE64__";
+
+// ======================================================================================
+// Version catalog: the source of truth for every label, tooltip, table, export and
+// __bench.describe(). Change a version here and the whole page (and the README tables,
+// regenerated from describe()) follow.
+// ======================================================================================
+const MODES = [
+  {
+    id: 'canvas', tier: 'base', short: 'Canvas 2D', tag: 'N draws', name: 'Canvas 2D (fillRect per sprite)',
+    grade: 'F', plain: 'The browser\'s built-in 2D canvas, the usual way: JavaScript moves every sprite, then sets a transform and fills a rectangle for each one.',
+    why: 'Slowest: one drawing call per sprite, all on the CPU. Capped at 100k sprites to keep the browser responsive.',
+    simLbl: 'JS scalar', apiLbl: 'Canvas 2D', bytesPerObj: 0, drawLbl: 'N fillRect', cap: 100000,
+    desc: 'Naive baseline: JS steps each sprite, then ctx.setTransform + fillRect per sprite in index order (painter\'s order). The browser rasterizes on its own (often GPU-accelerated) canvas, outside our timing.'
+  },
+  {
+    id: 'pxsprite', tier: 'base', short: 'Pixi Sprites', tag: 'scene graph', name: 'PixiJS Sprites (JS)',
+    grade: 'E', plain: 'PixiJS the usual way: one Sprite object per sprite in a scene graph. JavaScript moves every sprite and PixiJS walks the scene and batches the sprites into draw calls every frame.',
+    why: 'PixiJS batches well, but every sprite is a JavaScript object whose transform the engine rebuilds every frame. Capped at 250k sprites.',
+    needs: 'PixiJS from cdn.jsdelivr.net', simLbl: 'JS scalar', apiLbl: 'PixiJS WebGL', bytesPerObj: 80, drawLbl: 'auto-batched', cap: 250000,
+    desc: 'PixiJS v8 Container of N Sprite(Texture.WHITE) with tint. JS writes x, y, rotation and scale per sprite; Pixi recomputes world transforms, batches quads (4 vertices × 20 B) and uploads them every frame.'
+  },
+  {
+    id: 'pxpart', tier: 'base', short: 'Pixi Particles', tag: 'particles', name: 'PixiJS ParticleContainer (JS)',
+    grade: 'D', plain: 'PixiJS\'s fast path for many sprites: a ParticleContainer of light Particle objects. JavaScript still moves every sprite; PixiJS packs only the properties that change.',
+    why: 'Best-practice PixiJS: no scene graph per sprite. JavaScript math and the per-frame upload remain.',
+    needs: 'PixiJS from cdn.jsdelivr.net', simLbl: 'JS scalar', apiLbl: 'PixiJS WebGL', bytesPerObj: 48, drawLbl: '1 batched',
+    desc: 'PixiJS v8 ParticleContainer with dynamic position, rotation and vertex (scale) properties. JS steps the sprites and writes Particle fields; Pixi repacks the dynamic attributes for all 4 vertices of each particle and uploads them.'
+  },
+  {
+    id: 'pxc', tier: 'base', short: 'Pixi + C', tag: 'C → Particles', name: 'PixiJS ParticleContainer + C/wasm',
+    grade: 'D+', best: true, plain: 'The same ParticleContainer, but C compiled to WebAssembly moves the sprites (SIMD: 4 sprites per instruction). JavaScript only copies the results into the particles.',
+    why: 'Best of group 1: the fair engine baseline, with C doing the math. PixiJS still repacks and uploads every sprite every frame.',
+    needs: 'PixiJS from cdn.jsdelivr.net', simLbl: 'C SIMD128', apiLbl: 'PixiJS WebGL', bytesPerObj: 48, drawLbl: '1 batched',
+    desc: 'Isolates engine cost from language cost: C/wasm step16() writes 16 B records (x, y, angle, scale) into wasm memory; a tight JS loop copies them into Particle objects; PixiJS packs and uploads as in Pixi Particles.'
+  },
+  {
+    id: 'gjs', tier: 'cpu', short: 'JS Sim', tag: '16B', name: 'WebGPU + JS sim (16B)',
+    grade: 'D-', plain: 'No engine: raw WebGPU draws each sprite from a compact 16-byte record, but JavaScript still moves every sprite.',
+    why: 'A third of PixiJS\'s per-sprite upload, but the JavaScript math dominates.',
+    needs: 'WebGPU', simLbl: 'JS scalar', apiLbl: 'Raw WebGPU', bytesPerObj: 16, drawLbl: '1 instanced',
+    desc: 'Raw WebGPU with vertex pulling: one instanced 4-vertex triangle strip per sprite reads (x, y, angle, scale) as f32x4. Colour and draw order come from the instance index. Driven by the JS step.'
+  },
+  {
+    id: 'gc', tier: 'cpu', short: 'C/wasm 16B', tag: '16B', name: 'WebGPU + C/wasm SIMD (16B)',
+    grade: 'C', plain: 'Raw WebGPU fed by the C/wasm SIMD simulation: 16 bytes per sprite uploaded every frame.',
+    why: 'Fast CPU math and a small upload; one CPU core still moves every sprite.',
+    needs: 'WebGPU', simLbl: 'C SIMD128', apiLbl: 'Raw WebGPU', bytesPerObj: 16, drawLbl: '1 instanced',
+    desc: 'SoA state in wasm linear memory; step16() moves 4 sprites per SIMD128 op and writes f32 (x, y, angle, scale) records that are uploaded straight from wasm memory with queue.writeBuffer.'
+  },
+  {
+    id: 'gc8', tier: 'cpu', short: 'C/wasm 8B', tag: '8B', name: 'WebGPU + C/wasm Packed (8B)',
+    grade: 'C+', best: true, plain: 'Like C/wasm 16B, but each sprite is packed into 8 bytes: 16-bit position, angle and size. Half the upload.',
+    why: 'Best of group 2: half the upload of C/wasm 16B for a few SIMD instructions of packing. Every sprite still crosses to the GPU every frame.',
+    needs: 'WebGPU', simLbl: 'C SIMD128', apiLbl: 'Raw WebGPU', bytesPerObj: 8, drawLbl: '1 instanced',
+    desc: 'step8() packs snorm16 x/2, y/2 (positions within ±2) and unorm16 angle (turns) and size / SMAX: 8 B per sprite, 2 per CPU cache line more than 16 B. Unpacked in WGSL with unpack2x16snorm / unpack2x16unorm (core WGSL, no extensions).'
+  },
+  {
+    id: 'gpu', tier: 'gpu', short: 'Compute 0-Copy', tag: '0B', name: 'WebGPU Compute (Zero-Copy)',
+    grade: 'B', plain: 'The sprites live in GPU memory and a compute shader moves them. The CPU sends only a 320-byte command packet per frame.',
+    why: 'CPU cost falls to a fraction of a millisecond, but every sprite is still drawn, even off-screen ones.',
+    needs: 'WebGPU', simLbl: 'WGSL Compute', apiLbl: 'Raw WebGPU', bytesPerObj: 0, fixedBytes: 320, drawLbl: '1 dispatch + 1 draw',
+    desc: 'State made by C/wasm and uploaded once. Every frame a compute shader steps every sprite and writes a 16 B instance record (x, y, packed angle + size, index) in GPU memory; one instanced draw reads them. The CPU uploads only the command packet.'
+  },
+  {
+    id: 'hybrid', tier: 'gpu', short: 'Hybrid + Cull', tag: 'Indirect', name: 'Hybrid C + Indirect Viewport Cull',
+    grade: 'B+', best: true, plain: 'Compute 0-Copy plus culling: the compute shader also drops sprites outside the view and draws the rest with one indirect draw. C/wasm still runs the gameplay.',
+    why: 'Best of group 3: the same tiny CPU cost, and off-screen sprites cost nothing to draw.',
+    needs: 'WebGPU', simLbl: 'C Cmds + WGSL', apiLbl: 'Raw WebGPU', bytesPerObj: 0, fixedBytes: 320, drawLbl: '1 dispatch + Indirect',
+    desc: 'Game architecture: C/wasm runs gameplay (shockwaves) and the view, sending a 320 B packet. WGSL steps the sprites, tests each against the view rectangle, compacts survivors with workgroup-shared atomics (one global atomic per 256 sprites) and drives drawIndirect.'
+  },
+  {
+    id: 'ultra', tier: 'ultra', gpuMade: true, depthKeys: true, short: 'Ultra2d', tag: 'front-to-back', name: 'Resident Ultra2d (front-to-back early-z)',
+    grade: 'A', best: true, plain: 'Everything on the GPU from the start: no sprite data is ever uploaded. Visible sprites are drawn front to back, so the depth test throws away the hidden pixels before they are coloured. Stores only position and velocity; size, spin and colour are recomputed.',
+    why: 'Best of group 4: no upload ever, a 4-byte index per visible sprite instead of a 16-byte record, and almost no overdraw in a dense disk.',
+    needs: 'WebGPU', simLbl: 'C Cmds + WGSL', apiLbl: 'Raw WebGPU', bytesPerObj: 0, fixedBytes: 320, drawLbl: '1 dispatch + Indirect', bodyBytes: 16, bufBytes: 8,
+    desc: 'Scene created on the GPU (0 bytes ever uploaded); 16 B of moving state per sprite in two 8 B arrays. The cull pass walks the sprites from the highest index down and writes a 4 B index list with an order-preserving compaction (count per workgroup, one-workgroup scan, scatter by rank), so the indirect draw runs exactly front to back; the depth buffer holds the index, so early-z rejects hidden fragments. Capped at 16M sprites: an f32 depth holds every index exactly only up to 2^24. The 2D form of Hi-Z: in 2D the draw order is the depth, so there is no sort and no pyramid.'
+  },
+  {
+    id: 'ultra_b2f', tier: 'ultra', gpuMade: true, depthKeys: true, short: 'Ultra2d − F2B', tag: 'ablation', name: 'Ultra2d drawn back to front',
+    grade: 'A-', plain: 'Ultra2d drawing in the natural order, back to front: every sprite\'s pixels are coloured, then painted over by the ones in front.',
+    why: 'Ablation: the gap to Ultra2d is what front-to-back early-z buys. It grows with overlap (more sprites per pixel).',
+    needs: 'WebGPU', simLbl: 'C Cmds + WGSL', apiLbl: 'Raw WebGPU', bytesPerObj: 0, fixedBytes: 320, drawLbl: '1 dispatch + Indirect', bodyBytes: 16, bufBytes: 8,
+    desc: 'Ablation: Ultra2d with the cull pass walking the sprites from index 0 up (the same order-preserving compaction), so the draw runs exactly back to front and every covered pixel passes the depth test and is shaded and written. Capped at 16M like Ultra2d.'
+  },
+  {
+    id: 'ultra_blend', tier: 'ultra', gpuMade: true, short: 'Ultra2d Blend', tag: 'ablation', name: 'Ultra2d with painter\'s blending',
+    grade: 'A-', plain: 'Ultra2d drawn the way 2D engines draw: every sprite back to front, in order, with alpha blending and no depth buffer.',
+    why: 'Ablation: the gap to Ultra2d is what swapping blending for a depth test buys. Blending reads and writes every covered pixel of every sprite.',
+    needs: 'WebGPU', simLbl: 'C Cmds + WGSL', apiLbl: 'Raw WebGPU', bytesPerObj: 0, fixedBytes: 320, drawLbl: '1 dispatch + Indirect', bodyBytes: 16, bufBytes: 8,
+    desc: 'Ablation: Ultra2d with no depth attachment and src-alpha blending (as PixiJS and most 2D engines draw). Painter\'s order must then be exact, and a compacted visible list loses it (workgroups finish in any order), so it draws all N sprites in index order and collapses off-screen ones in the vertex shader. Every covered pixel of every sprite costs a framebuffer read-modify-write.'
+  },
+  {
+    id: 'raster', tier: 'raster', gpuMade: true, raster: true, short: 'Raster2d', tag: 'compute', name: 'Resident Raster2d (compute rasterizer)',
+    grade: 'S', best: true, plain: 'Small sprites skip the triangle hardware: a compute shader works out their pixels itself, and each pixel keeps the index of the top sprite with one 32-bit atomic. The colour is looked up from that index at the end. Only big sprites use triangles.',
+    why: 'Expected best overall: one pass, 16 B per sprite, and a sprite of a few pixels costs a few atomics instead of two triangles. Works on every WebGPU GPU: no 64-bit atomics needed.',
+    needs: 'WebGPU', simLbl: 'C Cmds + WGSL', apiLbl: 'Raw WebGPU', bytesPerObj: 0, fixedBytes: 320, drawLbl: '1 dispatch + HW + resolve', bodyBytes: 16, bufBytes: 8,
+    desc: 'One compute pass steps every sprite and rasterizes it if its pixel box is at most 64 px²: for each covered pixel, atomicMax(pixel, index + 1). Painter\'s order is "highest index wins", so the max is exact and order-independent, and 32 bits hold it (Resident3d needs 64-bit atomics to pack depth and colour). Early-z: an atomicLoad skips pixels a higher index already owns. Bigger sprites go to the hardware as triangles whose fragment shader does the same atomicMax into the same buffer, so there is no merge step. A fullscreen pass turns indices into colours.'
+  },
+  {
+    id: 'raster_noez', tier: 'raster', gpuMade: true, raster: true, short: 'Raster2d − EZ', tag: 'ablation', name: 'Raster2d without early-z',
+    grade: 'A+', plain: 'Raster2d without the early-z check: every covered pixel of every sprite does an atomic write, even where a sprite in front already owns it.',
+    why: 'Ablation: the gap to Raster2d is what early-z buys. It grows with overlap.',
+    needs: 'WebGPU', simLbl: 'C Cmds + WGSL', apiLbl: 'Raw WebGPU', bytesPerObj: 0, fixedBytes: 320, drawLbl: '1 dispatch + HW + resolve', bodyBytes: 16, bufBytes: 8,
+    desc: 'Ablation: Raster2d with the atomicLoad pre-check removed, so every covered pixel issues an atomicMax.'
+  },
+  {
+    id: 'raster_allsw', tier: 'raster', gpuMade: true, raster: true, short: 'Raster2d − HW', tag: 'ablation', name: 'Raster2d with no hardware hand-off',
+    grade: 'A+', plain: 'Raster2d drawing every sprite in the compute shader, however big, with no hand-off of big sprites to the triangle hardware.',
+    why: 'Ablation: the same as Raster2d in the default view (every sprite is small); zoomed in, one thread per big sprite stalls its neighbours, and the gap is what the hardware hand-off buys.',
+    needs: 'WebGPU', simLbl: 'C Cmds + WGSL', apiLbl: 'Raw WebGPU', bytesPerObj: 0, fixedBytes: 320, drawLbl: '1 dispatch + resolve', bodyBytes: 16, bufBytes: 8,
+    desc: 'Ablation: Raster2d with no size limit on the inline rasterizer. Use Zoom In to see the cost of big sprites on single threads.'
+  },
+  {
+    id: 'raster_mat', tier: 'raster', gpuMade: true, raster: true, short: 'Raster2d + Matter', tag: 'materials', name: 'Raster2d with Matter Lab materials',
+    grade: 'S-', plain: 'Raster2d, then every screen pixel is shaded with a real material baked by Matter Lab Studio (granite, basalt, porphyry or glowing lava): colour, surface bumps, roughness and glow, lit by a moving light. Each pixel already knows which sprite won it, so the material is worked out once per screen pixel, never for hidden sprites.',
+    why: 'Raster2d plus a fixed cost per screen pixel: the gap to Raster2d should stay flat as the sprite count grows (1M or 256M sprites cost the same to shade).',
+    needs: 'WebGPU', simLbl: 'C Cmds + WGSL', apiLbl: 'Raw WebGPU', bytesPerObj: 0, fixedBytes: 320, drawLbl: '1 dispatch + HW + material resolve', bodyBytes: 16, bufBytes: 8,
+    desc: 'Visibility-buffer materials: Raster2d\'s pixel buffer already holds index + 1 of the top sprite. The resolve pass reads that sprite\'s position, rebuilds its angle and size from the index, maps the pixel into the sprite\'s own frame (UV), and samples a 4-layer material atlas baked offline by reference/Resident3d/benchmarks/matter-lab/bake.cjs (src/materials/make.py): albedo + roughness, tangent normal + occlusion, emission. GGX highlight, mip level from the sprite\'s pixel size, normals turned with the sprite. Overdraw never reaches the material: one shade per screen pixel.'
+  }
+];
+const TIERS = [
+  { id: 'base', n: 1, name: 'Canvas 2D & PixiJS Baselines', mem: 'engine',
+    plain: 'The browser\'s 2D canvas and the PixiJS engine. The CPU moves every sprite and the engine packs and uploads every sprite every frame.' },
+  { id: 'cpu', n: 2, name: 'Raw WebGPU + CPU Sim', mem: '16 B → 8 B',
+    plain: 'No engine. The CPU moves the sprites (JavaScript or C/wasm) and uploads a 16 or 8-byte record per sprite every frame.' },
+  { id: 'gpu', n: 3, name: 'GPU-Resident & Hybrid', mem: '0 B / sprite',
+    plain: 'The sprites live and move in GPU memory. The CPU sends a 320-byte command packet per frame.' },
+  { id: 'ultra', n: 4, name: 'Resident Ultra2d', mem: '0 B ever · F2B',
+    plain: 'Created on the GPU and never uploaded. Visible sprites are drawn front to back so hidden pixels are never coloured.' },
+  { id: 'raster', n: 5, name: 'Resident Raster2d', mem: '16 B/sprite',
+    plain: 'Small sprites skip triangles: a compute shader writes their pixels, and each pixel keeps the top sprite\'s index. Up to 256M sprites.' }
+];
+const GRADES = [
+  ['S', 'Small sprites skip the triangle pipeline: a compute shader writes their pixels (Resident Raster2d).'],
+  ['A', 'Everything on the GPU, plus front-to-back early-z (Resident Ultra2d).'],
+  ['B', 'Sprites live and move in GPU memory; the CPU sends only a command packet (group 3).'],
+  ['C', 'C/wasm moves the sprites on the CPU and uploads compact records to raw WebGPU (group 2).'],
+  ['D', 'An engine (PixiJS) fast path, or JavaScript feeding raw WebGPU.'],
+  ['E', 'An engine scene graph with one object per sprite.'],
+  ['F', 'One CPU drawing call per sprite.']
+];
+const GRADE_NOTE = 'Grade = expected speed of the technique at 1M+ sprites in the default view, S fastest to F slowest; + and - order versions within a letter. ★ = the best version in its group. Versions tagged "ablation" are their group\'s best with one technique switched off, to measure what it buys, so they grade lower on purpose. Resident2d grades follow the measured Resident3d ladder and are provisional until 2D runs on real GPUs are in. Real results depend on the GPU and the view: zoomed in, culling and the Raster hardware hand-off matter more.';
+const HUD_HELP = [
+  ['fps / ms', 'Frames per second the page shows, and the average time between frames. Capped by the display refresh (120 fps on a 120 Hz screen): once two versions reach it, compare GPU ms instead.'],
+  ['CPU sim', 'CPU time spent moving the sprites each frame (JavaScript or C/wasm, plus copying into PixiJS objects). Near zero when the GPU moves them.'],
+  ['CPU sync / upload', 'CPU time spent handing data to the GPU: the per-sprite records, or only the 320-byte command packet.'],
+  ['CPU render submit', 'CPU time spent recording and submitting the GPU commands (for PixiJS, also walking its scene and packing its buffers; for Canvas 2D, all the fillRect calls).'],
+  ['GPU pass time', 'Time the GPU spends on the version\'s work, measured by the GPU\'s own clock (timestamp queries). "n/a" where the browser does not expose timestamp-query, and for PixiJS and Canvas 2D, which draw outside this page\'s GPU device.'],
+  ['CPU→GPU copy', 'Bytes sent to the GPU per frame, and the bandwidth that takes at the current fps. "0-copy" means only the small command packet.'],
+  ['Visible / draws', 'Sprites drawn after culling and the share culled. Raster2d adds HW = big sprites handed to the hardware triangle rasterizer, and no EZ / no HW for the ablations.'],
+  ['Active path', 'The selected version, with its grade.']
+];
+const OPTIONS_HELP = [
+  ['Objects', 'How many sprites. Counts this GPU cannot hold in one buffer are greyed out. Above 1M only the GPU-created versions (groups 4 and 5) run; Canvas 2D stops at 100k and Pixi Sprites at 250k.'],
+  ['Suite', 'How long each version is warmed up and measured. Scaling Sweep runs every count from 25k up to this GPU\'s ceiling and tabulates fps and GPU ms per count.'],
+  ['Run Benchmark', 'Runs every version that fits at the chosen count, one after another, with the default camera, then shows CPU, GPU and fps results with each version\'s grade.'],
+  ['Zoom In (Cull Test)', 'A camera 7× closer, near the disk edge: most sprites fall outside the view (tests culling) and the rest are about 25 px wide (Raster2d hands them to the hardware).'],
+  ['Drag / scroll', 'Pan and zoom the camera yourself. Benchmarks reset to the default camera unless Zoom In is on.'],
+  ['⚡ Shockwave / Shift+Click', 'A C/wasm gameplay event that pushes the sprites outward with a vortex. It works in every version.'],
+  ['C-Director', 'Lets C/wasm spawn orbiting shockwaves on its own, like a game\'s gameplay logic.'],
+  ['Copy JSON / Copy Markdown Report / Download CSV', 'Export the last run. Every row carries the version id, grade and plain description, so a person or an agent can read it without this page.']
+];
+const GLOSSARY = [
+  ['Sprite', 'One flat object on screen. Here every sprite is a spinning, pulsing coloured square; a game would texture it.'],
+  ['Painter\'s order', 'Drawing back to front so nearer things cover farther ones. In Resident2d the order is the sprite index: a higher index is always on top, in every version.'],
+  ['Draw call', 'One "draw this" command to the GPU (or, for Canvas 2D, one fillRect). Each costs CPU time, so one per sprite stalls early.'],
+  ['Scene graph', 'An engine\'s tree of objects (PixiJS Container and Sprite). Flexible, but every object\'s transform is rebuilt in JavaScript every frame.'],
+  ['ParticleContainer', 'PixiJS\'s fast path for many sprites: light Particle objects with no children, packed straight into one buffer. Only the properties marked dynamic are repacked every frame.'],
+  ['Instancing', 'Drawing many copies of one shape with a single draw call; each copy reads its own position and rotation from a buffer.'],
+  ['16 B / 8 B record', 'Bytes sent to the GPU per sprite per frame: f32 x, y, angle, size (16 B), or the same as 16-bit numbers (8 B).'],
+  ['SIMD128', 'WebAssembly instructions that process 4 numbers at once, so the C simulation moves 4 sprites per instruction.'],
+  ['GPU-resident', 'The sprite data stays in GPU memory between frames; nothing per sprite crosses from the CPU to the GPU.'],
+  ['Compute shader', 'A GPU program that is not drawing. Here it moves the sprites, culls them and, in Raster2d, draws small ones itself.'],
+  ['Command packet (320 B)', 'What the CPU still sends each frame to the GPU-resident versions: the time step, the view and the C/wasm gameplay events.'],
+  ['Indirect draw', 'A draw whose sprite count the GPU writes itself, so the CPU never waits to learn how many sprites survived culling.'],
+  ['Viewport culling', 'Skipping sprites outside the visible rectangle (the 2D frustum).'],
+  ['Front-to-back early-z', 'Drawing the top sprites first with a depth test, so pixels already covered are rejected before they are coloured. In 2D the depth is just the sprite index: no sort, no Hi-Z pyramid.'],
+  ['Overdraw', 'How many sprites cover the same pixel. At 1M sprites in the default view each pixel of the disk is covered about 10 times; only the top one is visible.'],
+  ['Compute rasterizer', 'Working out which pixels a shape covers in a compute shader instead of the GPU\'s triangle hardware. It wins for shapes of a few pixels, where the hardware\'s cost per triangle dominates.'],
+  ['Sprite-index pixels', 'Raster2d\'s pixel buffer holds the index + 1 of the top sprite, not a colour. atomicMax keeps the highest index, which is exactly painter\'s order, and the colour is recomputed from the index at the end. 32 bits are enough, so no optional GPU feature is needed.'],
+  ['Atomic', 'A memory update no other thread can tear. Raster2d keeps the top sprite per pixel with a 32-bit atomicMax.'],
+  ['Early-z (Raster2d)', 'Reading the pixel first and skipping the atomic write when a sprite in front already owns it.'],
+  ['Hardware hand-off', 'Raster2d sends sprites bigger than 64 px² to the triangle hardware, whose fragment shader writes the same atomicMax into the same pixel buffer.'],
+  ['Procedural attributes', 'Size, spin, phase and colour are recomputed from the sprite\'s index with a hash every frame instead of being stored, so the GPU-created versions store only 16 B per sprite (position and velocity).'],
+  ['Per-buffer limit', 'WebGPU caps the size of one buffer (often 2 GiB on desktop GPUs), not total GPU memory. Position and velocity sit in two 8 B arrays, so one buffer holds 8 B per sprite: 256M sprites fit in 2 GiB.'],
+  ['Ablation', 'A version with one technique switched off, so its gap to the group\'s best shows what that technique buys.'],
+  ['GPU ms (timestamp queries)', 'GPU time per frame from the GPU\'s own clock, between the start and end of the version\'s passes.'],
+  ['Vsync cap', 'The page cannot show more frames than the display refreshes (60, 120 or 144 Hz). Versions at the cap are told apart by GPU ms.'],
+  ['P50 / P95', 'Median and 95th-percentile frame time. A P95 far above the P50 means stutter.']
+];
+// One row per Resident3d saving: what it becomes in 2D (rendered in the "3D → 2D" table)
+const MAP_3D_2D = [
+  ['Compiled math', 'C/wasm SIMD128 moves 4 cubes per instruction instead of JavaScript.', 'The same: C/wasm moves 4 sprites per instruction.', 'pxc, gc'],
+  ['Smaller records', '64 B matrix → 32 B → 16 B (f16 + snorm16) per cube per frame.', '16 B → 8 B (snorm16 position, unorm16 angle and size). PixiJS uploads about 48 to 80 B per sprite.', 'gc8'],
+  ['GPU-resident state', 'Cubes live in GPU memory; the CPU sends a 384 B packet.', 'The same, with a 320 B packet (no frustum planes, just a view rectangle).', 'gpu'],
+  ['Culling + indirect draw', 'Frustum culling with workgroup compaction and drawIndexedIndirect.', 'Viewport culling with the same compaction and drawIndirect.', 'hybrid'],
+  ['Occlusion culling', 'Two-phase Hi-Z: draw last frame\'s visible cubes, build a depth pyramid, test the rest.', 'Gets simpler: the draw order is the depth (the index), so walking the sprites from the top index down, with an order-preserving compaction, draws exactly front to back and plain early-z rejects hidden pixels. No pyramid, no second phase, no sort.', 'ultra vs ultra_b2f'],
+  ['Fewer vertices', 'A cube drawn as a 7-vertex hexagon instead of a 24-vertex box.', 'Already minimal: a square is a 4-vertex strip with no index buffer. The 2D saving here is dropping blending for a depth test.', 'ultra vs ultra_blend'],
+  ['Procedural attributes', '24 B of moving state; size, spin, axis and colour from a hash.', '16 B of moving state (position, velocity); size, spin, phase and colour from a hash.', 'ultra, raster'],
+  ['Compute rasterizer', '64-bit atomicMax packs exact depth and colour; 32-bit fallback quantizes both.', 'Gets stronger: 32 bits hold the top sprite\'s index, which is exact painter\'s order. Colour is recomputed from the index at the end. No optional feature, identical on every GPU.', 'raster'],
+  ['Early-z in the rasterizer', 'A separate per-pixel depth hint buffer.', 'No extra buffer: read the pixel itself; the key is the order.', 'raster vs raster_noez'],
+  ['Big shapes to hardware', 'Cooperative pass for mid-size cubes; big ones drawn as hexagons and merged by a resolve pass.', 'Big sprites go to triangles whose fragment shader does the same atomicMax into the same buffer: no merge.', 'raster vs raster_allsw'],
+  ['Per-pixel materials', 'Raster resolves the colour already packed in each pixel.', 'Pixels hold the sprite index, so the resolve is a visibility buffer: Matter Lab materials (colour, normals, roughness, glow) are shaded once per screen pixel, never for hidden sprites.', 'raster vs raster_mat']
+];
+const RESULT_FIELDS = {
+  id: 'stable version id', name: 'version name', grade: 'expected speed class of the technique, S fastest to F slowest', best: 'true for the best version of its group',
+  group: 'group id (base, cpu, gpu, ultra, raster)', plain: 'what the version does, in plain words', skipped: 'why the version did not run at this count',
+  frames: 'frames measured', fps: 'frames shown per second (capped by the display refresh)', frameP50: 'median time between frames, ms', frameP95: '95th-percentile time between frames, ms',
+  cpu: 'CPU ms per frame (sim + sync + render)', cpuP50: 'median CPU ms per frame', cpuP95: '95th-percentile CPU ms per frame',
+  sim: 'CPU ms moving the sprites', sync: 'CPU ms handing data to the GPU', render: 'CPU ms recording and submitting draw commands',
+  gpu: 'GPU ms per frame from timestamp queries (null where unavailable)', uploadMB: 'MiB sent CPU to GPU per frame (engines: estimated from their vertex format)', uploadGBs: 'GB/s that upload needs at the measured fps',
+  drawn: 'sprites drawn after culling (hybrid and GPU-created versions)', hardware: 'Raster2d: big sprites handed to the hardware triangle rasterizer',
+  earlyZ: 'Raster2d early-z on or off', bodyBytes: 'bytes of state stored per sprite on the GPU', count: 'sprites in the scene'
+};
+const AGENT_NOTE = 'For agents and scripts: in this page, window.__bench.describe() returns everything in this guide as JSON (groups, versions with grades, the 3D → 2D map, options, live-panel fields, result fields, terms, test hooks), window.__bench.modes() lists the versions with what this device can run, and window.__bench.results holds the last run. Version ids are stable. In the repository, AGENTS.md is the entry point, and the MODES array in src/index.html is the source of truth for Resident2d versions and grades (reference/Resident3d/src/index.html for Resident3d).';
+const HOOKS = {
+  'ready': 'a promise that resolves once the page has started (WebGPU device, first version)',
+  'describe()': 'everything this page explains, as JSON',
+  'modes()': 'every version with whether it runs on this device',
+  'explain(idOrTerm)': 'one version (by id) or one term, option or live-panel field (by name), in plain words',
+  'count(n)': 'choose the object count (one of the Objects options); true if accepted',
+  'setMode(id)': 'switch to a version; resolves true once it renders',
+  'bench()': 'run the suite chosen in the page; results then in results',
+  'results': 'the last finished run, with fields explained (same as Copy JSON)',
+  'report()': 'the last run as the Markdown report',
+  'info()': 'device features and limits as granted, sprite ceilings',
+  'debug()': 'the active version\'s latest GPU stats: drawn, hardware sprites, GPU ms',
+  'snap(type)': 'read back the current frame as a data URL',
+  'pause(on)': 'freeze the animation (render the identical frame in two versions)',
+  'zoom(on)': 'the Zoom In camera',
+  'camera({x, y, zoom})': 'manual camera; the disk has radius 1 and zoom 1 fits it',
+  'pulse()': 'a C/wasm shockwave'
+};
+
+// ======================================================================================
+// Scene constants (shared with sim2d.c and the WGSL): disk of radius 1, gravity -G p/|p|^3
+// ======================================================================================
+const SCENE = { G: 0.1, SOFT: 0.004, WAVE: 0.35, SMAX: 0.008, dt: 1 / 60 };
+const BG = [7 / 255, 9 / 255, 12 / 255];
+const PAL = [[0.20, 0.83, 0.60], [0.22, 0.74, 0.97], [0.65, 0.55, 0.98], [0.98, 0.75, 0.14], [0.98, 0.44, 0.52], [0.64, 0.90, 0.21]];
+const CPU_MAX = 1 << 20;
+const COUNTS = [10000, 25000, 50000, 100000, 250000, 500000, 1000000, 2000000, 4000000, 8000000, 16000000, 32000000, 64000000, 128000000, 256000000];
+const SWEEP_COUNTS = [25000, 100000, 500000, 1000000, 4000000, 16000000, 64000000, 256000000];
+const MAT_SIZE = 256, MAT_LAYERS = 4, MAT_NAMES = ['granite', 'basalt', 'porphyry', 'lava']; // Matter Lab atlas
+const INLINE_MAX = 64; // Raster2d: sprites with a pixel box up to this many px² are drawn in the compute pass
+let GPU_BIND = 256 * 1024 * 1024;
+const DEPTH_MAX = (1 << 24) - 1; // depth-buffer draw order is exact up to 2^24 sprites (f32 integers)
+const capOf = m => m.cap ? m.cap : m.gpuMade ? Math.min(Math.floor(GPU_BIND / (m.bufBytes || 8)), m.depthKeys ? DEPTH_MAX : Infinity) : CPU_MAX;
+
+const $ = id => document.getElementById(id);
+const fmt = (x, d = 2) => Number.isFinite(x) ? x.toFixed(d) : '–';
+const esc = v => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+const gradeOf = m => m ? m.grade + (m.best ? '★' : '') : '';
+const badge = m => m ? `<span class="gr gr-${m.grade[0]}" title="Grade ${m.grade}${m.best ? ', best in its group' : ''}">${gradeOf(m)}</span>` : '';
+const modeById = id => MODES.find(m => m.id === id);
+const tierOf = m => TIERS.find(T => T.id === m.tier);
+const modeTip = m => `${m.name} · grade ${m.grade}${m.best ? ' ★ best in group ' + tierOf(m).n : ''}\n${m.plain}\n${m.why}${m.needs ? '\nNeeds: ' + m.needs : ''}`;
+const fmtN = n => n >= 1e6 ? (n / 1e6) + 'M' : n >= 1e3 ? (n / 1e3) + 'k' : String(n);
+
+// Counter-based hash, bit-identical to hash2d() in sim2d.c and the WGSL
+function hash2d(x) {
+  x = (x ^ (x >>> 16)) >>> 0; x = Math.imul(x, 0x7feb352d) >>> 0;
+  x = (x ^ (x >>> 15)) >>> 0; x = Math.imul(x, 0x846ca68b) >>> 0;
+  return (x ^ (x >>> 16)) >>> 0;
+}
+const shadeLevel = (i, n) => Math.min(15, Math.floor(i / n * 16));
+// Colour of sprite i: palette entry from the hash, brighter towards the top of the draw order
+function colorOf(i, n) {
+  const p = PAL[hash2d((i ^ 0x5bd1e995) >>> 0) % 6], k = 0.35 + 0.65 * shadeLevel(i, n) / 15;
+  return [p[0] * k, p[1] * k, p[2] * k];
+}
+
+/* ---------- Theme ---------- */
+const themes = ['auto', 'dark', 'light'];
+let themeIdx = 0;
+$('theme-btn').addEventListener('click', () => {
+  themeIdx = (themeIdx + 1) % 3;
+  const th = themes[themeIdx];
+  if (th === 'auto') document.documentElement.removeAttribute('data-theme');
+  else document.documentElement.setAttribute('data-theme', th);
+  $('theme-btn').textContent = 'Theme: ' + th[0].toUpperCase() + th.slice(1);
+});
+
+/* ---------- C/wasm core ---------- */
+const wasmBytes = Uint8Array.from(atob(WASM_B64), c => c.charCodeAt(0));
+const W = (await WebAssembly.instantiate(wasmBytes, {})).instance.exports;
+const wmem = () => W.memory.buffer;
+const field = k => new Float32Array(wmem(), W.field(k), CPU_MAX);
+const cmdF32 = () => new Float32Array(wmem(), W.cmd_ptr(), W.cmd_bytes() / 4);
+let cInitN = 0;
+function cInit(n) { if (cInitN !== n) { W.init(0, n); cInitN = n; } else W.init(0, n); }
+
+// JS twin of step16(): same physics, same records (x, y, angle, scale), scalar JavaScript
+function makeJSState(n) {
+  cInit(n);
+  const S = { n, px: new Float32Array(n), py: new Float32Array(n), vx: new Float32Array(n), vy: new Float32Array(n),
+    sz: new Float32Array(n), sp: new Float32Array(n), ph: new Float32Array(n), rec: new Float32Array(n * 4) };
+  S.px.set(field(0).subarray(0, n)); S.py.set(field(1).subarray(0, n)); S.vx.set(field(2).subarray(0, n)); S.vy.set(field(3).subarray(0, n));
+  S.sz.set(field(4).subarray(0, n)); S.sp.set(field(5).subarray(0, n)); S.ph.set(field(6).subarray(0, n));
+  return S;
+}
+function stepJS(S, t, dt) {
+  const { n, px, py, vx, vy, sz, sp, ph, rec } = S, G = SCENE.G, soft = SCENE.SOFT, wave = SCENE.WAVE;
+  const cf = cmdF32(), ncmd = W.cmd_count();
+  for (let i = 0; i < n; i++) {
+    let x = px[i], y = py[i], ux = vx[i], uy = vy[i];
+    const r2 = x * x + y * y + soft, k = -G * dt / (r2 * Math.sqrt(r2));
+    ux += x * k; uy += y * k;
+    for (let c = 0; c < ncmd; c++) {
+      const o = 16 + c * 8, dx = x - cf[o], dy = y - cf[o + 1], rad = cf[o + 2];
+      const q2 = dx * dx + dy * dy + soft, q = 1 / (1 + q2 / (rad * rad + 1e-6)), ir = q * q / Math.sqrt(q2);
+      const fr = ir * cf[o + 3] * dt, fs = ir * cf[o + 4] * dt;
+      ux += dx * fr - dy * fs; uy += dy * fr + dx * fs;
+    }
+    x += ux * dt; y += uy * dt;
+    px[i] = x; py[i] = y; vx[i] = ux; vy[i] = uy;
+    const j = i * 4;
+    rec[j] = x; rec[j + 1] = y; rec[j + 2] = sp[i] * t + ph[i];
+    rec[j + 3] = sz[i] * (1 + wave * Math.sin(1.3 * t - 6 * Math.sqrt(x * x + y * y)));
+  }
+  return rec;
+}
+
+// ======================================================================================
+// WebGPU device: every feature and the best limits the adapter offers
+// ======================================================================================
+let gpu = null, gpuErr = null, hasTS = false;
+async function getGPU() {
+  if (gpu) return gpu;
+  if (gpuErr) throw gpuErr;
+  try {
+    if (!navigator.gpu) throw new Error('WebGPU is not available in this browser.');
+    const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+    if (!adapter) throw new Error('No WebGPU adapter available.');
+    const lim = {};
+    for (const k in adapter.limits) if (typeof adapter.limits[k] === 'number') lim[k] = adapter.limits[k];
+    let device;
+    try { device = await adapter.requestDevice({ requiredFeatures: [...adapter.features], requiredLimits: lim }); }
+    catch (e) {
+      console.warn('Max-out device request refused, falling back:', e);
+      device = await adapter.requestDevice({ requiredFeatures: adapter.features.has('timestamp-query') ? ['timestamp-query'] : [] });
+    }
+    hasTS = device.features.has('timestamp-query');
+    GPU_BIND = Math.min(device.limits.maxStorageBufferBindingSize, device.limits.maxBufferSize);
+    device.lost.then(i => { console.error('WebGPU device lost:', i.message); gpu = null; gpuErr = new Error('WebGPU device lost: ' + i.message); });
+    device.addEventListener('uncapturederror', e => console.error('WebGPU uncaptured error:', e.error.message));
+    const ctx = $('cv').getContext('webgpu');
+    const format = navigator.gpu.getPreferredCanvasFormat();
+    ctx.configure({ device, format, alphaMode: 'opaque' });
+    let info = adapter.info || {};
+    gpu = { adapter, device, ctx, format, info };
+    refreshCountOptions();
+    return gpu;
+  } catch (e) { gpuErr = e; throw e; }
+}
+
+// ======================================================================================
+// WGSL
+// ======================================================================================
+const COMMON_WGSL = /* wgsl */`
+struct Cmd {
+  t: f32, dt: f32, G: f32, soft: f32,
+  wave: f32, n: u32, flags: u32, pad0: u32,
+  view: vec4f,              // cx, cy, kx, ky: clip = (p - c) * k
+  px: vec4f,                // W, H (pixels)
+  ev: array<vec4f, 16>,     // 8 gameplay events: (x, y, radius, strength), (swirl, progress, -, -)
+};
+@group(0) @binding(0) var<uniform> cmd: Cmd;
+const SMAX: f32 = ${SCENE.SMAX};
+const TAU: f32 = 6.2831853;
+fn hash2d(x0: u32) -> u32 {
+  var x = x0;
+  x ^= x >> 16u; x *= 0x7feb352du;
+  x ^= x >> 15u; x *= 0x846ca68bu;
+  x ^= x >> 16u;
+  return x;
+}
+fn u01(i: u32, k: u32) -> f32 { return f32(hash2d(i * 0x9E3779B9u + k * 0x85EBCA6Bu) >> 8u) * (1.0 / 16777216.0); }
+// Procedural attributes: never stored on the GPU, rebuilt from the index
+fn sizeOf(i: u32) -> f32 { return 0.0016 + 0.0026 * u01(i, 4u); }
+fn angleOf(i: u32) -> f32 { return (u01(i, 5u) - 0.5) * 5.0 * cmd.t + u01(i, 6u) * TAU; }
+// The pulse radius is |p| after the move, unsoftened, in every version (CPU, compute and vertex)
+fn scaleOf(i: u32, p: vec2f) -> f32 { return sizeOf(i) * (1.0 + cmd.wave * sin(1.3 * cmd.t - 6.0 * length(p))); }
+fn colorOf(i: u32) -> vec3f {
+  var pal = array<vec3f, 6>(${PAL.map(c => `vec3f(${c.join(', ')})`).join(', ')});
+  let lvl = min(15.0, floor(f32(i) / f32(cmd.n) * 16.0));
+  return pal[hash2d(i ^ 0x5bd1e995u) % 6u] * (0.35 + 0.65 * lvl / 15.0);
+}
+// Draw order = index: a higher index is in front. Depth buffer cleared to 0, compare 'greater'.
+// An f32 holds every integer up to 2^24 exactly, so versions that use the depth buffer stop at 16M.
+fn depthOf(i: u32) -> f32 { return f32(i + 1u) * (1.0 / 16777216.0); }  // exact for i + 1 <= 2^24 (DEPTH_MAX)
+// One step of the shared physics.
+fn advance(p: ptr<function, vec2f>, v: ptr<function, vec2f>) {
+  let r2 = dot(*p, *p) + cmd.soft;
+  let r = sqrt(r2);
+  *v += *p * (-cmd.G * cmd.dt / (r2 * r));
+  let nev = (cmd.flags >> 8u) & 0xffu;
+  for (var c = 0u; c < nev; c++) {
+    let a = cmd.ev[c * 2u];
+    let b = cmd.ev[c * 2u + 1u];
+    let d = *p - a.xy;
+    let q2 = dot(d, d) + cmd.soft;
+    let q = 1.0 / (1.0 + q2 / (a.z * a.z + 1e-6));
+    let ir = q * q / sqrt(q2);
+    let fr = ir * a.w * cmd.dt;
+    let fs = ir * b.x * cmd.dt;
+    *v += vec2f(d.x * fr - d.y * fs, d.y * fr + d.x * fs);
+  }
+  *p += *v * cmd.dt;
+}
+fn linearIndex(g: vec3u, nw: vec3u) -> u32 { return g.y * nw.x * 256u + g.x; }
+fn onScreen(p: vec2f, s: f32) -> bool {
+  let c = (p - cmd.view.xy) * cmd.view.zw;
+  let m = s * 1.4143 * cmd.view.zw;
+  return all(abs(c) <= vec2f(1.0) + m);
+}
+struct VO { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) col: vec3f, @location(1) @interpolate(flat) key: u32 };
+fn place(i: u32, p: vec2f, ang: f32, s: f32, vi: u32) -> VO {
+  let k = vec2f(f32(vi & 1u) * 2.0 - 1.0, f32(vi >> 1u) * 2.0 - 1.0);
+  let c = cos(ang);
+  let sn = sin(ang);
+  let w = p + vec2f(c * k.x - sn * k.y, sn * k.x + c * k.y) * s;
+  var o: VO;
+  o.pos = vec4f((w - cmd.view.xy) * cmd.view.zw, depthOf(i), 1.0);
+  o.col = colorOf(i);
+  o.key = i + 1u;
+  return o;
+}
+@fragment fn fs(v: VO) -> @location(0) vec4f { return vec4f(v.col, 1.0); }
+`;
+
+// Group 2: per-sprite records uploaded by the CPU every frame
+const REC16_WGSL = COMMON_WGSL + /* wgsl */`
+@group(0) @binding(1) var<storage, read> rec: array<vec4f>;
+@vertex fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VO {
+  let r = rec[ii];
+  return place(ii, r.xy, r.z, r.w, vi);
+}`;
+const REC8_WGSL = COMMON_WGSL + /* wgsl */`
+@group(0) @binding(1) var<storage, read> rec: array<vec2u>;
+@vertex fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VO {
+  let r = rec[ii];
+  let aw = unpack2x16unorm(r.y);
+  return place(ii, unpack2x16snorm(r.x) * 2.0, aw.x * TAU, aw.y * SMAX, vi);
+}`;
+
+// Scene generator on the GPU (groups 4 and 5): same formulas as init() in sim2d.c
+const GEN_WGSL = COMMON_WGSL + /* wgsl */`
+@group(0) @binding(1) var<storage, read_write> pos: array<vec2f>;
+@group(0) @binding(2) var<storage, read_write> vel: array<vec2f>;
+@compute @workgroup_size(256) fn gen(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) nw: vec3u) {
+  let i = linearIndex(g, nw);
+  if (i >= cmd.n) { return; }
+  let r = 0.06 + 0.94 * sqrt(u01(i, 1u));
+  let a = u01(i, 2u) * TAU;
+  let c = cos(a);
+  let s = sin(a);
+  let v = sqrt(cmd.G / r) * (0.97 + 0.06 * u01(i, 3u));
+  pos[i] = vec2f(r * c, r * s);
+  vel[i] = vec2f(-s * v, c * v);
+}`;
+
+// Group 3: step on the GPU, write 16 B instance records (all, or the visible ones compacted)
+const groupThreeWGSL = cull => COMMON_WGSL + /* wgsl */`
+@group(0) @binding(1) var<storage, read_write> pos: array<vec2f>;
+@group(0) @binding(2) var<storage, read_write> vel: array<vec2f>;
+@group(0) @binding(3) var<storage, read_write> inst: array<vec4u>;
+@group(0) @binding(4) var<storage, read_write> args: array<atomic<u32>>;
+var<workgroup> wcount: atomic<u32>;
+var<workgroup> wbase: u32;
+@compute @workgroup_size(256) fn main(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) nw: vec3u, @builtin(local_invocation_index) li: u32) {
+  let i = linearIndex(g, nw);
+  var vis = false;
+  var rec = vec4u(0u);
+  if (i < cmd.n) {
+    var p = pos[i];
+    var v = vel[i];
+    advance(&p, &v);
+    pos[i] = p;
+    vel[i] = v;
+    let s = scaleOf(i, p);
+    rec = vec4u(bitcast<u32>(p.x), bitcast<u32>(p.y), pack2x16unorm(vec2f(fract(angleOf(i) / TAU), s / SMAX)), i);
+    vis = ${cull ? 'onScreen(p, s)' : 'true'};
+  }
+  ${cull ? `
+  if (li == 0u) { atomicStore(&wcount, 0u); }
+  workgroupBarrier();
+  var slot = 0u;
+  if (vis) { slot = atomicAdd(&wcount, 1u); }
+  workgroupBarrier();
+  if (li == 0u) { wbase = atomicAdd(&args[1], atomicLoad(&wcount)); }
+  let base = workgroupUniformLoad(&wbase);
+  if (vis) { inst[base + slot] = rec; }` : `if (vis) { inst[i] = rec; }`}
+}`;
+const INST_WGSL = COMMON_WGSL + /* wgsl */`
+@group(0) @binding(1) var<storage, read> inst: array<vec4u>;
+@vertex fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VO {
+  let r = inst[ii];
+  let aw = unpack2x16unorm(r.z);
+  return place(r.w, vec2f(bitcast<f32>(r.x), bitcast<f32>(r.y)), aw.x * TAU, aw.y * SMAX, vi);
+}`;
+
+// Group 4: step + cull into a 4 B index list in exact draw order, with an order-preserving
+// compaction (count -> scan -> scatter), so front to back (f2b) really is front to back.
+//   count:   step every sprite, count the visible ones per workgroup into wgc[]
+//   scan:    one workgroup turns the counts into each workgroup's start offset; total -> args[1]
+//   scatter: re-test visibility (same function, same moved position), write index i at
+//            start + rank inside the workgroup. Workgroup w holds a contiguous run of the walk.
+const ultraCullWGSL = f2b => COMMON_WGSL + /* wgsl */`
+@group(0) @binding(1) var<storage, read_write> pos: array<vec2f>;
+@group(0) @binding(2) var<storage, read_write> vel: array<vec2f>;
+@group(0) @binding(3) var<storage, read_write> list: array<u32>;
+@group(0) @binding(4) var<storage, read_write> args: array<u32>;
+@group(0) @binding(5) var<storage, read_write> wgc: array<u32>;
+var<workgroup> sh: array<u32, 256>;
+// exclusive prefix sum over the 256 threads of a workgroup (Hillis-Steele)
+fn wgScan(li: u32, v: u32) -> u32 {
+  sh[li] = v;
+  workgroupBarrier();
+  for (var o = 1u; o < 256u; o <<= 1u) {
+    var a = 0u;
+    if (li >= o) { a = sh[li - o]; }
+    workgroupBarrier();
+    sh[li] += a;
+    workgroupBarrier();
+  }
+  return sh[li] - v;
+}
+fn spriteOf(gi: u32) -> u32 { return ${f2b ? 'cmd.n - 1u - gi' : 'gi'}; }
+@compute @workgroup_size(256) fn count(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) nw: vec3u, @builtin(local_invocation_index) li: u32, @builtin(workgroup_id) w: vec3u) {
+  let gi = linearIndex(g, nw);
+  var vis = 0u;
+  if (gi < cmd.n) {
+    let i = spriteOf(gi);
+    var p = pos[i];
+    var v = vel[i];
+    advance(&p, &v);
+    pos[i] = p;
+    vel[i] = v;
+    vis = select(0u, 1u, onScreen(p, scaleOf(i, p)));
+  }
+  let before = wgScan(li, vis);
+  if (li == 255u) { wgc[w.y * nw.x + w.x] = before + vis; }
+}
+@compute @workgroup_size(256) fn scan(@builtin(local_invocation_index) li: u32) {
+  let L = arrayLength(&wgc);
+  let C = (L + 255u) / 256u;
+  var sum = 0u;
+  for (var k = li * C; k < min(L, li * C + C); k++) { sum += wgc[k]; }
+  var run = wgScan(li, sum);
+  for (var k = li * C; k < min(L, li * C + C); k++) { let c = wgc[k]; wgc[k] = run; run += c; }
+  if (li == 255u) { args[1] = run; }
+}
+@compute @workgroup_size(256) fn scatter(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) nw: vec3u, @builtin(local_invocation_index) li: u32, @builtin(workgroup_id) w: vec3u) {
+  let gi = linearIndex(g, nw);
+  var vis = 0u;
+  var i = 0u;
+  if (gi < cmd.n) {
+    i = spriteOf(gi);
+    let p = pos[i];
+    vis = select(0u, 1u, onScreen(p, scaleOf(i, p)));
+  }
+  let rank = wgScan(li, vis);
+  if (vis == 1u) { list[wgc[w.y * nw.x + w.x] + rank] = i; }
+}`;
+// Vertex shader for an index list (Ultra2d draws, Raster2d hardware hand-off)
+const LIST_VS_WGSL = /* wgsl */`
+@group(0) @binding(1) var<storage, read> pos: array<vec2f>;
+@group(0) @binding(2) var<storage, read> list: array<u32>;
+@vertex fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VO {
+  let i = list[ii];
+  let p = pos[i];
+  return place(i, p, angleOf(i), scaleOf(i, p), vi);
+}`;
+const ULTRA_DRAW_WGSL = COMMON_WGSL + LIST_VS_WGSL;
+// Ultra2d Blend: every sprite in index order (exact painter's order); off-screen ones collapse to nothing
+const ULTRA_BLEND_WGSL = COMMON_WGSL + /* wgsl */`
+@group(0) @binding(1) var<storage, read> pos: array<vec2f>;
+@vertex fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) i: u32) -> VO {
+  let p = pos[i];
+  let s = scaleOf(i, p);
+  var o = place(i, p, angleOf(i), s, vi);
+  if (!onScreen(p, s)) { o.pos = vec4f(2.0, 2.0, 0.0, 1.0); }
+  return o;
+}`;
+
+// Group 5: one compute pass steps every sprite and rasterizes the small ones itself.
+// pix[] holds index + 1 of the top sprite per pixel; atomicMax = painter's order.
+const rasterWGSL = (ez, allsw) => COMMON_WGSL + /* wgsl */`
+@group(0) @binding(1) var<storage, read_write> pos: array<vec2f>;
+@group(0) @binding(2) var<storage, read_write> vel: array<vec2f>;
+@group(0) @binding(3) var<storage, read_write> pix: array<atomic<u32>>;
+@group(0) @binding(4) var<storage, read_write> list: array<u32>;
+@group(0) @binding(5) var<storage, read_write> args: array<atomic<u32>>;
+var<workgroup> wvis: atomic<u32>;
+@compute @workgroup_size(256) fn main(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) nw: vec3u, @builtin(local_invocation_index) li: u32) {
+  if (li == 0u) { atomicStore(&wvis, 0u); }
+  workgroupBarrier();
+  let i = linearIndex(g, nw);
+  if (i < cmd.n) {
+    var p = pos[i];
+    var v = vel[i];
+    advance(&p, &v);
+    pos[i] = p;
+    vel[i] = v;
+    let W = cmd.px.x;
+    let H = cmd.px.y;
+    let ppu = cmd.view.w * H * 0.5;                    // pixels per world unit
+    let cl = (p - cmd.view.xy) * cmd.view.zw;
+    let cp = vec2f((cl.x + 1.0) * 0.5 * W, (1.0 - cl.y) * 0.5 * H);
+    let ang = angleOf(i);
+    let ca = cos(ang);
+    let sa = sin(ang);
+    let spx = scaleOf(i, p) * ppu;
+    let e = spx * (abs(ca) + abs(sa));                // half-size of the rotated square's pixel box
+    let x0 = max(0.0, ceil(cp.x - e - 0.5));
+    let x1 = min(W - 1.0, floor(cp.x + e - 0.5));
+    let y0 = max(0.0, ceil(cp.y - e - 0.5));
+    let y1 = min(H - 1.0, floor(cp.y + e - 0.5));
+    if (x1 >= x0 && y1 >= y0) {
+      atomicAdd(&wvis, 1u);
+      let key = i + 1u;
+      let area = (x1 - x0 + 1.0) * (y1 - y0 + 1.0);
+      if (${allsw ? 'false' : `area > ${INLINE_MAX}.0`}) {
+        let hs = atomicAdd(&args[1], 1u);              // big sprite: hardware triangles
+        if (hs < arrayLength(&list)) { list[hs] = i; }
+      } else {
+        let iw = u32(W);
+        for (var y = y0; y <= y1; y += 1.0) {
+          let dy = y + 0.5 - cp.y;
+          let row = u32(y) * iw;
+          for (var x = x0; x <= x1; x += 1.0) {
+            let dx = x + 0.5 - cp.x;
+            // pixel centre into the sprite's frame (screen y points down)
+            let lx = ca * dx - sa * dy;
+            let ly = -sa * dx - ca * dy;
+            if (abs(lx) <= spx && abs(ly) <= spx) {
+              let o = row + u32(x);
+              ${ez ? 'if (atomicLoad(&pix[o]) >= key) { continue; }' : ''}
+              atomicMax(&pix[o], key);
+            }
+          }
+        }
+      }
+    }
+  }
+  workgroupBarrier();
+  if (li == 0u) { let c = atomicLoad(&wvis); if (c > 0u) { atomicAdd(&args[4], c); } }
+}`;
+const RASTER_CLEAR_WGSL = /* wgsl */`
+@group(0) @binding(0) var<storage, read_write> pix4: array<vec4u>;
+@compute @workgroup_size(256) fn clear(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) nw: vec3u) {
+  let i = g.y * nw.x * 256u + g.x;
+  if (i < arrayLength(&pix4)) { pix4[i] = vec4u(0u); }
+}`;
+// Hardware hand-off: the fragment shader writes the same atomicMax into the same pixel buffer
+const rasterHwWGSL = ez => COMMON_WGSL + LIST_VS_WGSL + /* wgsl */`
+@group(0) @binding(3) var<storage, read_write> pix: array<atomic<u32>>;
+@fragment fn fsAtomic(v: VO) {
+  let o = u32(v.pos.y) * u32(cmd.px.x) + u32(v.pos.x);
+  ${ez ? 'if (atomicLoad(&pix[o]) >= v.key) { return; }' : ''}
+  atomicMax(&pix[o], v.key);
+}`;
+// Raster2d + Matter: shade each screen pixel from the sprite id it holds (a visibility buffer)
+const RASTER_MAT_WGSL = COMMON_WGSL + /* wgsl */`
+@group(0) @binding(1) var<storage, read> pixr: array<u32>;
+@group(0) @binding(2) var<storage, read> pos: array<vec2f>;
+@group(0) @binding(3) var samp: sampler;
+@group(0) @binding(4) var albedoTex: texture_2d_array<f32>;   // rgb basecolor (sRGB), a roughness
+@group(0) @binding(5) var normalTex: texture_2d_array<f32>;   // rgb tangent normal, a occlusion
+@group(0) @binding(6) var emitTex: texture_2d_array<f32>;     // rgb emission (sRGB)
+@vertex fn vsFull(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4f {
+  let x = f32((vi << 1u) & 2u);
+  let y = f32(vi & 2u);
+  return vec4f(x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0, 1.0);
+}
+@fragment fn fsMat(@builtin(position) fp: vec4f) -> @location(0) vec4f {
+  let id = pixr[u32(fp.y) * u32(cmd.px.x) + u32(fp.x)];
+  if (id == 0u) { return vec4f(${BG.map(v => v.toFixed(5)).join(', ')}, 1.0); }
+  let i = id - 1u;
+  let p = pos[i];
+  let s = scaleOf(i, p);
+  let ang = angleOf(i);
+  let c = cos(ang);
+  let sn = sin(ang);
+  // pixel centre -> world -> the sprite's own frame, k in [-1, 1]^2
+  let cl = vec2f(fp.x / cmd.px.x * 2.0 - 1.0, 1.0 - fp.y / cmd.px.y * 2.0);
+  let d = (cmd.view.xy + cl / cmd.view.zw - p) / s;
+  let k = clamp(vec2f(c * d.x + sn * d.y, -sn * d.x + c * d.y), vec2f(-1.0), vec2f(1.0));
+  // each sprite shows its own patch of its material
+  let tile = 0.35;
+  let uv = (k * 0.5 + 0.5) * tile + vec2f(u01(i, 8u), u01(i, 9u)) * (1.0 - tile);
+  let layer = hash2d(i ^ 0x2545F491u) % 4u;
+  let spx = s * cmd.view.w * cmd.px.y * 0.5;                       // sprite half-size in pixels
+  let lod = max(0.0, log2(${MAT_SIZE}.0 * tile / max(2.0 * spx, 1e-3)));
+  let A = textureSampleLevel(albedoTex, samp, uv, layer, lod);
+  let N = textureSampleLevel(normalTex, samp, uv, layer, lod);
+  let E = textureSampleLevel(emitTex, samp, uv, layer, lod).rgb;
+  var n = N.xyz * 2.0 - 1.0;
+  n = normalize(vec3f(c * n.x - sn * n.y, sn * n.x + c * n.y, n.z));   // turn with the sprite
+  let lt = cmd.t * 0.4;
+  let L = normalize(vec3f(cos(lt), sin(lt), 1.1));
+  let H = normalize(L + vec3f(0.0, 0.0, 1.0));
+  let rough = max(A.a, 0.08);
+  let a2 = rough * rough * rough * rough;
+  let nh = max(dot(n, H), 0.0);
+  let D = a2 / (3.14159 * pow(nh * nh * (a2 - 1.0) + 1.0, 2.0));
+  let nl = max(dot(n, L), 0.0);
+  // palette and draw-order shade stay readable as a light tint
+  let tint = mix(vec3f(1.0), colorOf(i) * 1.7, 0.28);
+  let base = A.rgb * tint;
+  let edge = 1.0 - 0.45 * smoothstep(0.78, 1.0, max(abs(k.x), abs(k.y)));  // bevel so sprites read apart
+  let lit = edge * base * (0.12 * N.a + 1.05 * nl) + vec3f(0.04 + 0.2 * (1.0 - rough)) * D * nl * 0.25 + E * 2.2;
+  return vec4f(pow(lit / (1.0 + lit), vec3f(1.0 / 2.2)) * 1.35, 1.0);
+}`;
+const RASTER_RESOLVE_WGSL = COMMON_WGSL + /* wgsl */`
+@group(0) @binding(1) var<storage, read> pixr: array<u32>;
+@vertex fn vsFull(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4f {
+  let x = f32((vi << 1u) & 2u);
+  let y = f32(vi & 2u);
+  return vec4f(x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0, 1.0);
+}
+@fragment fn fsResolve(@builtin(position) fp: vec4f) -> @location(0) vec4f {
+  let id = pixr[u32(fp.y) * u32(cmd.px.x) + u32(fp.x)];
+  if (id == 0u) { return vec4f(${BG.map(v => v.toFixed(5)).join(', ')}, 1.0); }
+  return vec4f(colorOf(id - 1u), 1.0);
+}`;
+
+// ======================================================================================
+// Matter Lab material atlas (Raster2d + Matter): 4 layers, baked by src/materials/make.py
+// ======================================================================================
+const MAT_SRC = { albedo: "__MAT_ALBEDO__", normal: "__MAT_NORMAL__", emission: "__MAT_EMISSION__" };
+let materials = null;
+async function getMaterials(device) {
+  if (materials) return materials;
+  const levels = Math.log2(MAT_SIZE) + 1;
+  const load = async (key, format) => {
+    const blob = await (await fetch('data:image/webp;base64,' + MAT_SRC[key])).blob();
+    const strip = await createImageBitmap(blob, { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+    const tex = device.createTexture({ size: [MAT_SIZE, MAT_SIZE, MAT_LAYERS], format, mipLevelCount: levels,
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT, label: 'mat-' + key });
+    for (let l = 0; l < MAT_LAYERS; l++) for (let m = 0; m < levels; m++) {
+      const w = MAT_SIZE >> m;
+      const bmp = await createImageBitmap(strip, l * MAT_SIZE, 0, MAT_SIZE, MAT_SIZE, { resizeWidth: w, resizeHeight: w, resizeQuality: 'high', colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+      device.queue.copyExternalImageToTexture({ source: bmp }, { texture: tex, mipLevel: m, origin: [0, 0, l] }, [w, w]);
+      bmp.close();
+    }
+    strip.close();
+    return tex;
+  };
+  materials = {
+    albedo: await load('albedo', 'rgba8unorm-srgb'), normal: await load('normal', 'rgba8unorm'), emission: await load('emission', 'rgba8unorm-srgb'),
+    sampler: device.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat' })
+  };
+  return materials;
+}
+
+// ======================================================================================
+// Shared GPU helpers
+// ======================================================================================
+const BU = () => GPUBufferUsage;
+function mkBuf(device, size, usage, label) { return device.createBuffer({ size: Math.max(16, Math.ceil(size / 16) * 16), usage, label }); }
+const pipeCache = new Map();
+function renderPipe(key, code, { depth = true, blend = false, vsEntry = 'vs', fsEntry = 'fs', noColor = false } = {}) {
+  if (pipeCache.has(key)) return pipeCache.get(key);
+  const { device, format } = gpu;
+  const module = device.createShaderModule({ code, label: key });
+  const p = device.createRenderPipeline({
+    label: key, layout: 'auto',
+    vertex: { module, entryPoint: vsEntry },
+    fragment: { module, entryPoint: fsEntry, targets: noColor ? [] : [{ format, blend: blend ? { color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' }, alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' } } : undefined }] },
+    primitive: { topology: vsEntry === 'vsFull' ? 'triangle-list' : 'triangle-strip' },
+    depthStencil: depth ? (noColor ? { format: 'depth32float', depthWriteEnabled: false, depthCompare: 'always' } : { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater' }) : undefined
+  });
+  pipeCache.set(key, p);
+  return p;
+}
+function computePipe(key, code, entryPoint) {
+  if (pipeCache.has(key)) return pipeCache.get(key);
+  const p = gpu.device.createComputePipeline({ label: key, layout: 'auto', compute: { module: gpu.device.createShaderModule({ code, label: key }), entryPoint } });
+  pipeCache.set(key, p);
+  return p;
+}
+const bg = (pipe, entries, group = 0) => gpu.device.createBindGroup({ layout: pipe.getBindGroupLayout(group), entries: entries.map((b, i) => b && ({ binding: b.binding ?? i, resource: { buffer: b.buffer || b } })).filter(Boolean) });
+// 2D dispatch so 256M sprites fit under maxComputeWorkgroupsPerDimension
+function dispatchSize(n) {
+  const groups = Math.max(1, Math.ceil(n / 256)), mx = gpu.device.limits.maxComputeWorkgroupsPerDimension;
+  const x = Math.min(groups, mx);
+  return [x, Math.ceil(groups / x)];
+}
+
+let depthTex = null;
+function getDepth(w, h) {
+  if (!depthTex || depthTex.width !== w || depthTex.height !== h) {
+    depthTex?.destroy();
+    depthTex = gpu.device.createTexture({ size: [w, h], format: 'depth32float', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+  }
+  return depthTex;
+}
+
+// Timestamps + counters read back without stalling: a small pool of mappable buffers
+function makeReadback(device) {
+  const qs = hasTS ? device.createQuerySet({ type: 'timestamp', count: 2 }) : null;
+  const resolve = hasTS ? device.createBuffer({ size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }) : null;
+  const pool = [0, 1, 2, 3].map(() => ({ buf: device.createBuffer({ size: 48, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }), busy: false }));
+  const R = { qs, gpuMs: null, args: null, gpuSamples: [] };
+  R.passTS = (begin) => qs ? (begin ? { querySet: qs, beginningOfPassWriteIndex: 0 } : { querySet: qs, endOfPassWriteIndex: 1 }) : undefined;
+  R.passTSBoth = () => qs ? { querySet: qs, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 } : undefined;
+  R.encode = (enc, argsBuf) => {
+    const slot = pool.find(s => !s.busy);
+    if (!slot) return null;
+    if (qs) { enc.resolveQuerySet(qs, 0, 2, resolve, 0); enc.copyBufferToBuffer(resolve, 0, slot.buf, 0, 16); }
+    if (argsBuf) enc.copyBufferToBuffer(argsBuf, 0, slot.buf, 16, 32);
+    slot.busy = true;
+    return slot;
+  };
+  R.after = slot => {
+    if (!slot) return;
+    slot.buf.mapAsync(GPUMapMode.READ).then(() => {
+      const ab = slot.buf.getMappedRange();
+      if (qs) {
+        const t = new BigUint64Array(ab, 0, 2);
+        const ms = Number(t[1] - t[0]) / 1e6;
+        if (ms > 0 && ms < 10000) { R.gpuMs = ms; R.gpuSamples.push(ms); }
+      }
+      R.args = Array.from(new Uint32Array(ab, 16, 8));
+      slot.buf.unmap(); slot.busy = false;
+    }).catch(() => { slot.busy = false; });
+  };
+  R.destroy = () => { qs?.destroy(); resolve?.destroy(); pool.forEach(s => s.buf.destroy()); };
+  return R;
+}
+
+const cmdBytes = W.cmd_bytes();
+// The C director writes the packet; the GPU versions upload it (320 B) every frame
+function buildCmd(t, dt, n, cull) {
+  const v = viewParams();
+  W.build_cmd(t, dt, n, v.cx, v.cy, v.kx, v.ky, v.W, v.H, cull ? 1 : 0);
+  return new Uint8Array(wmem(), W.cmd_ptr(), cmdBytes);
+}
+
+// ======================================================================================
+// Camera: world disk of radius 1; zoom 1 fits it in the view with a little margin
+// ======================================================================================
+const CAM_DEFAULT = { x: 0, y: 0, zoom: 1 }, CAM_ZOOM = { x: 0.62, y: 0.18, zoom: 7 };
+let cam = { ...CAM_DEFAULT }, zoomTest = false;
+const canvas = $('cv');
+function sizeCanvas(c) { const s = $('stage'); c.width = Math.max(1, s.clientWidth); c.height = Math.max(1, s.clientHeight); }
+function viewParams() {
+  const Wp = canvas.width, Hp = canvas.height, ky = cam.zoom / 1.08;
+  return { cx: cam.x, cy: cam.y, kx: ky * Hp / Wp, ky, W: Wp, H: Hp, ppu: ky * Hp / 2 };
+}
+
+// ======================================================================================
+// Group 1: Canvas 2D and PixiJS
+// ======================================================================================
+const FILLS = (() => { const a = []; for (let p = 0; p < 6; p++) for (let l = 0; l < 16; l++) { const k = 0.35 + 0.65 * l / 15; a.push(`rgb(${PAL[p].map(c => Math.round(c * k * 255)).join(',')})`); } return a; })();
+async function canvasPath(n) {
+  const c = document.createElement('canvas'); c.className = 'c2d'; $('stage').prepend(c); sizeCanvas(c);
+  const ctx = c.getContext('2d', { alpha: false });
+  const S = makeJSState(n);
+  const fillIdx = new Uint8Array(n);
+  for (let i = 0; i < n; i++) fillIdx[i] = (hash2d((i ^ 0x5bd1e995) >>> 0) % 6) * 16 + shadeLevel(i, n);
+  const bgCss = `rgb(${BG.map(v => Math.round(v * 255)).join(',')})`;
+  return {
+    upload: 0, el: c,
+    frame(t, dt) {
+      const t0 = performance.now();
+      const rec = stepJS(S, t, dt);
+      const t1 = performance.now();
+      if (c.width !== canvas.width || c.height !== canvas.height) sizeCanvas(c);
+      const v = viewParams(), hw = c.width / 2, hh = c.height / 2, ppu = v.ppu;
+      ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.fillStyle = bgCss; ctx.fillRect(0, 0, c.width, c.height);
+      let last = -1;
+      for (let i = 0; i < n; i++) {
+        const j = i * 4, sx = hw + (rec[j] - v.cx) * ppu, sy = hh - (rec[j + 1] - v.cy) * ppu, s = rec[j + 3] * ppu;
+        if (sx < -2 * s || sy < -2 * s || sx > c.width + 2 * s || sy > c.height + 2 * s) continue;
+        const ca = Math.cos(rec[j + 2]) * s, sa = Math.sin(rec[j + 2]) * s, f = fillIdx[i];
+        if (f !== last) { ctx.fillStyle = FILLS[f]; last = f; }
+        ctx.setTransform(ca, -sa, -sa, -ca, sx, sy);
+        ctx.fillRect(-1, -1, 2, 2);
+      }
+      return { sim: t1 - t0, sync: 0, render: performance.now() - t1 };
+    },
+    snap: (type) => c.toDataURL(type),
+    destroy() { c.remove(); }
+  };
+}
+
+let PIXI = null, pixiErr = null;
+async function loadPixi() {
+  if (PIXI) return PIXI;
+  if (pixiErr) throw pixiErr;
+  try { PIXI = await import('pixi.js'); setPill('p-pixi', true, 'PixiJS ' + (PIXI.VERSION || '')); return PIXI; }
+  catch (e) { pixiErr = new Error('PixiJS could not load from cdn.jsdelivr.net (' + (e.message || e) + ')'); setPill('p-pixi', false, 'PixiJS: offline'); throw pixiErr; }
+}
+async function pixiPath(n, kind) {
+  const P = await loadPixi();
+  const c = document.createElement('canvas'); c.className = 'pixi'; $('stage').prepend(c); sizeCanvas(c);
+  const renderer = await P.autoDetectRenderer({ canvas: c, width: c.width, height: c.height, preference: 'webgl', background: 0x07090c, antialias: false, preserveDrawingBuffer: true, autoDensity: false, resolution: 1 });
+  const stage = new P.Container(), world = new P.Container();
+  stage.addChild(world);
+  const tex = P.Texture.WHITE, tw = tex.orig?.width || tex.width || 1;
+  const useC = kind === 'pxc';
+  const S = useC ? null : makeJSState(n);
+  if (useC) { cInit(n); W.clear_cmds(); }
+  const tint = i => { const k = colorOf(i, n); return (Math.round(k[0] * 255) << 16) | (Math.round(k[1] * 255) << 8) | Math.round(k[2] * 255); };
+  let items;
+  if (kind === 'pxsprite') {
+    items = new Array(n);
+    for (let i = 0; i < n; i++) { const s = new P.Sprite(tex); s.anchor.set(0.5); s.tint = tint(i); world.addChild(s); items[i] = s; }
+  } else {
+    const pc = new P.ParticleContainer({ dynamicProperties: { position: true, rotation: true, vertex: true, uvs: false, color: false } });
+    items = new Array(n);
+    for (let i = 0; i < n; i++) { const p = new P.Particle({ texture: tex, anchorX: 0.5, anchorY: 0.5, tint: tint(i) }); pc.addParticle(p); items[i] = p; }
+    world.addChild(pc);
+  }
+  const k2 = 2 / tw;
+  return {
+    upload: n * (kind === 'pxsprite' ? 80 : 48), el: c,
+    frame(t, dt) {
+      const t0 = performance.now();
+      let rec;
+      if (useC) { W.step16(0, n, t, dt); rec = new Float32Array(wmem(), W.out_ptr(), n * 4); } else rec = stepJS(S, t, dt);
+      if (kind === 'pxsprite') {
+        for (let i = 0; i < n; i++) { const s = items[i], j = i * 4; s.position.set(rec[j], rec[j + 1]); s.rotation = rec[j + 2]; s.scale.set(rec[j + 3] * k2); }
+      } else {
+        for (let i = 0; i < n; i++) { const p = items[i], j = i * 4, sc = rec[j + 3] * k2; p.x = rec[j]; p.y = rec[j + 1]; p.rotation = rec[j + 2]; p.scaleX = sc; p.scaleY = sc; }
+      }
+      const t1 = performance.now();
+      if (c.width !== canvas.width || c.height !== canvas.height) { sizeCanvas(c); renderer.resize(c.width, c.height); }
+      const v = viewParams();
+      world.position.set(c.width / 2 - v.cx * v.ppu, c.height / 2 + v.cy * v.ppu);
+      world.scale.set(v.ppu, -v.ppu);
+      renderer.render(stage);
+      return { sim: t1 - t0, sync: 0, render: performance.now() - t1 };
+    },
+    snap: (type) => c.toDataURL(type),
+    destroy() { stage.destroy({ children: true }); renderer.destroy(); c.remove(); }
+  };
+}
+
+// ======================================================================================
+// Group 2: raw WebGPU fed by the CPU (JS or C/wasm), records uploaded every frame
+// ======================================================================================
+async function cpuGpuPath(n, kind) {
+  const { device } = await getGPU();
+  const bytes = kind === 'gc8' ? 8 : 16;
+  const pipe = renderPipe('rec' + bytes, bytes === 8 ? REC8_WGSL : REC16_WGSL);
+  const cmdBuf = mkBuf(device, cmdBytes, BU().UNIFORM | BU().COPY_DST, 'cmd');
+  const recBuf = mkBuf(device, n * bytes, BU().STORAGE | BU().COPY_DST, 'records');
+  const bind = bg(pipe, [cmdBuf, recBuf]);
+  const S = kind === 'gjs' ? makeJSState(n) : null;
+  if (!S) cInit(n);
+  const RB = makeReadback(device);
+  return {
+    upload: n * bytes + cmdBytes, RB,
+    frame(t, dt) {
+      const t0 = performance.now();
+      let src;
+      if (S) src = stepJS(S, t, dt);
+      else if (bytes === 8) { W.step8(0, n, t, dt); src = new Uint8Array(wmem(), W.out_ptr(), n * 8); }
+      else { W.step16(0, n, t, dt); src = new Uint8Array(wmem(), W.out_ptr(), n * 16); }
+      const t1 = performance.now();
+      device.queue.writeBuffer(cmdBuf, 0, buildCmd(t, dt, n, false));
+      device.queue.writeBuffer(recBuf, 0, src.buffer, src.byteOffset, n * bytes);
+      const t2 = performance.now();
+      const enc = device.createCommandEncoder();
+      const v = viewParams();
+      const rp = enc.beginRenderPass({
+        colorAttachments: [{ view: gpu.ctx.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: BG[0], g: BG[1], b: BG[2], a: 1 } }],
+        depthStencilAttachment: { view: getDepth(v.W, v.H).createView(), depthLoadOp: 'clear', depthStoreOp: 'discard', depthClearValue: 0 },
+        timestampWrites: RB.passTSBoth()
+      });
+      rp.setPipeline(pipe); rp.setBindGroup(0, bind); rp.draw(4, n); rp.end();
+      const slot = RB.encode(enc, null);
+      device.queue.submit([enc.finish()]);
+      RB.after(slot);
+      return { sim: t1 - t0, sync: t2 - t1, render: performance.now() - t2 };
+    },
+    destroy() { cmdBuf.destroy(); recBuf.destroy(); RB.destroy(); }
+  };
+}
+
+// ======================================================================================
+// Group 3: GPU-resident state (made by C/wasm, uploaded once); compute writes records
+// ======================================================================================
+async function residentPath(n, cull) {
+  const { device } = await getGPU();
+  cInit(n);
+  const comp = computePipe('g3' + cull, groupThreeWGSL(cull), 'main');
+  const draw = renderPipe('inst', INST_WGSL);
+  const cmdBuf = mkBuf(device, cmdBytes, BU().UNIFORM | BU().COPY_DST, 'cmd');
+  const pos = mkBuf(device, n * 8, BU().STORAGE | BU().COPY_DST, 'pos'), vel = mkBuf(device, n * 8, BU().STORAGE | BU().COPY_DST, 'vel');
+  const inst = mkBuf(device, n * 16, BU().STORAGE, 'inst');
+  const args = mkBuf(device, 32, BU().STORAGE | BU().INDIRECT | BU().COPY_DST | BU().COPY_SRC, 'args');
+  device.queue.writeBuffer(args, 0, new Uint32Array([4, 0, 0, 0, 0, 0, 0, 0]));
+  // one-time upload of the C-made scene, interleaved into (x, y) pairs
+  const px = field(0), py = field(1), vx = field(2), vy = field(3), P2 = new Float32Array(n * 2), V2 = new Float32Array(n * 2);
+  for (let i = 0; i < n; i++) { P2[2 * i] = px[i]; P2[2 * i + 1] = py[i]; V2[2 * i] = vx[i]; V2[2 * i + 1] = vy[i]; }
+  device.queue.writeBuffer(pos, 0, P2); device.queue.writeBuffer(vel, 0, V2);
+  const cb = bg(comp, [cmdBuf, pos, vel, inst, cull ? args : null]);
+  const db = bg(draw, [cmdBuf, inst]);
+  const RB = makeReadback(device);
+  const [dx, dy] = dispatchSize(n);
+  return {
+    upload: cmdBytes, RB, culls: cull,
+    frame(t, dt) {
+      const t1 = performance.now();
+      device.queue.writeBuffer(cmdBuf, 0, buildCmd(t, dt, n, cull));
+      const t2 = performance.now();
+      const enc = device.createCommandEncoder();
+      if (cull) enc.clearBuffer(args, 4, 4);
+      const cp = enc.beginComputePass({ timestampWrites: RB.passTS(true) });
+      cp.setPipeline(comp); cp.setBindGroup(0, cb); cp.dispatchWorkgroups(dx, dy); cp.end();
+      const v = viewParams();
+      const rp = enc.beginRenderPass({
+        colorAttachments: [{ view: gpu.ctx.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: BG[0], g: BG[1], b: BG[2], a: 1 } }],
+        depthStencilAttachment: { view: getDepth(v.W, v.H).createView(), depthLoadOp: 'clear', depthStoreOp: 'discard', depthClearValue: 0 },
+        timestampWrites: RB.passTS(false)
+      });
+      rp.setPipeline(draw); rp.setBindGroup(0, db);
+      if (cull) rp.drawIndirect(args, 0); else rp.draw(4, n);
+      rp.end();
+      const slot = RB.encode(enc, args);
+      device.queue.submit([enc.finish()]);
+      RB.after(slot);
+      return { sim: 0, sync: t2 - t1, render: performance.now() - t2 };
+    },
+    destroy() { [cmdBuf, pos, vel, inst, args].forEach(b => b.destroy()); RB.destroy(); }
+  };
+}
+
+// GPU-created scene (groups 4 and 5): 0 bytes of sprite data ever uploaded
+function genScene(device, n, cmdBuf) {
+  const pos = mkBuf(device, n * 8, BU().STORAGE, 'pos'), vel = mkBuf(device, n * 8, BU().STORAGE, 'vel');
+  const gp = computePipe('gen', GEN_WGSL, 'gen');
+  device.queue.writeBuffer(cmdBuf, 0, buildCmd(0, 0, n, false));
+  const enc = device.createCommandEncoder();
+  const p = enc.beginComputePass(); p.setPipeline(gp); p.setBindGroup(0, bg(gp, [cmdBuf, pos, vel])); p.dispatchWorkgroups(...dispatchSize(n)); p.end();
+  device.queue.submit([enc.finish()]);
+  return { pos, vel };
+}
+
+// ======================================================================================
+// Group 4: Resident Ultra2d
+// ======================================================================================
+async function ultraPath(n, variant) {
+  const { device } = await getGPU();
+  const f2b = variant === 'ultra', blend = variant === 'ultra_blend';
+  const cmdBuf = mkBuf(device, cmdBytes, BU().UNIFORM | BU().COPY_DST, 'cmd');
+  const { pos, vel } = genScene(device, n, cmdBuf);
+  const list = mkBuf(device, blend ? 16 : n * 4, BU().STORAGE, 'list');
+  const args = mkBuf(device, 32, BU().STORAGE | BU().INDIRECT | BU().COPY_DST | BU().COPY_SRC, 'args');
+  device.queue.writeBuffer(args, 0, new Uint32Array([4, 0, 0, 0, 0, 0, 0, 0]));
+  const [dx, dy] = dispatchSize(n);
+  const wgc = device.createBuffer({ size: dx * dy * 4, usage: GPUBufferUsage.STORAGE, label: 'workgroup counts' });
+  const code = ultraCullWGSL(f2b);
+  const cCount = computePipe('ucount' + f2b, code, 'count');
+  const cScan = computePipe('uscan' + f2b, code, 'scan');
+  const cScat = computePipe('uscat' + f2b, code, 'scatter');
+  const draw = blend ? renderPipe('ublend', ULTRA_BLEND_WGSL, { depth: false, blend: true }) : renderPipe('udraw', ULTRA_DRAW_WGSL);
+  const bCount = bg(cCount, [cmdBuf, pos, vel, null, null, wgc]);
+  const bScan = blend ? null : bg(cScan, [null, null, null, null, args, wgc]);
+  const bScat = blend ? null : bg(cScat, [cmdBuf, pos, null, list, null, wgc]);
+  const db = bg(draw, blend ? [cmdBuf, pos] : [cmdBuf, pos, list]);
+  const RB = makeReadback(device);
+  return {
+    upload: cmdBytes, RB, culls: !blend,
+    frame(t, dt) {
+      const t1 = performance.now();
+      device.queue.writeBuffer(cmdBuf, 0, buildCmd(t, dt, n, true));
+      const t2 = performance.now();
+      const enc = device.createCommandEncoder();
+      const cp = enc.beginComputePass({ timestampWrites: RB.passTS(true) });
+      cp.setPipeline(cCount); cp.setBindGroup(0, bCount); cp.dispatchWorkgroups(dx, dy);
+      if (!blend) {
+        cp.setPipeline(cScan); cp.setBindGroup(0, bScan); cp.dispatchWorkgroups(1);
+        cp.setPipeline(cScat); cp.setBindGroup(0, bScat); cp.dispatchWorkgroups(dx, dy);
+      }
+      cp.end();
+      const v = viewParams();
+      const rp = enc.beginRenderPass({
+        colorAttachments: [{ view: gpu.ctx.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: BG[0], g: BG[1], b: BG[2], a: 1 } }],
+        depthStencilAttachment: blend ? undefined : { view: getDepth(v.W, v.H).createView(), depthLoadOp: 'clear', depthStoreOp: 'discard', depthClearValue: 0 },
+        timestampWrites: RB.passTS(false)
+      });
+      rp.setPipeline(draw); rp.setBindGroup(0, db);
+      if (blend) rp.draw(4, n); else rp.drawIndirect(args, 0);
+      rp.end();
+      const slot = RB.encode(enc, blend ? null : args);
+      device.queue.submit([enc.finish()]);
+      RB.after(slot);
+      return { sim: 0, sync: t2 - t1, render: performance.now() - t2 };
+    },
+    destroy() { [cmdBuf, pos, vel, list, args, wgc].forEach(b => b.destroy()); RB.destroy(); }
+  };
+}
+
+// ======================================================================================
+// Group 5: Resident Raster2d
+// ======================================================================================
+async function rasterPath(n, variant) {
+  const { device } = await getGPU();
+  const ez = variant !== 'raster_noez', allsw = variant === 'raster_allsw';
+  const cmdBuf = mkBuf(device, cmdBytes, BU().UNIFORM | BU().COPY_DST, 'cmd');
+  const { pos, vel } = genScene(device, n, cmdBuf);
+  const list = mkBuf(device, allsw ? 16 : Math.min(n, 1 << 24) * 4, BU().STORAGE, 'hw-list');
+  const args = mkBuf(device, 32, BU().STORAGE | BU().INDIRECT | BU().COPY_DST | BU().COPY_SRC, 'args');
+  device.queue.writeBuffer(args, 0, new Uint32Array([4, 0, 0, 0, 0, 0, 0, 0]));
+  const comp = computePipe(`rmain${ez}${allsw}`, rasterWGSL(ez, allsw), 'main');
+  const clr = computePipe('rclear', RASTER_CLEAR_WGSL, 'clear');
+  const hw = renderPipe('rhw' + ez, rasterHwWGSL(ez), { fsEntry: 'fsAtomic', noColor: true });
+  const mat = variant === 'raster_mat' ? await getMaterials(device) : null;
+  const res = mat ? renderPipe('rmat', RASTER_MAT_WGSL, { depth: false, vsEntry: 'vsFull', fsEntry: 'fsMat' })
+    : renderPipe('rres', RASTER_RESOLVE_WGSL, { depth: false, vsEntry: 'vsFull', fsEntry: 'fsResolve' });
+  const RB = makeReadback(device);
+  let pix = null, pw = 0, ph = 0, cb, clb, hb, rb, clrDisp;
+  const [dx, dy] = dispatchSize(n);
+  function ensurePix(w, h) {
+    if (pix && pw === w && ph === h) return;
+    pix?.destroy();
+    pw = w; ph = h;
+    pix = mkBuf(device, w * h * 4, BU().STORAGE, 'pixels');
+    cb = bg(comp, [cmdBuf, pos, vel, pix, list, args]);
+    clb = bg(clr, [pix]);
+    hb = bg(hw, [cmdBuf, pos, list, pix]);
+    rb = mat ? device.createBindGroup({ layout: res.getBindGroupLayout(0), entries: [
+      { binding: 0, resource: { buffer: cmdBuf } }, { binding: 1, resource: { buffer: pix } }, { binding: 2, resource: { buffer: pos } },
+      { binding: 3, resource: mat.sampler }, { binding: 4, resource: mat.albedo.createView() },
+      { binding: 5, resource: mat.normal.createView() }, { binding: 6, resource: mat.emission.createView() }] })
+      : bg(res, [cmdBuf, pix]);
+    clrDisp = dispatchSize(Math.ceil(w * h / 4));
+  }
+  return {
+    upload: cmdBytes, RB, culls: true, raster: true, ez, allsw,
+    frame(t, dt) {
+      const t1 = performance.now();
+      const v = viewParams();
+      ensurePix(v.W, v.H);
+      device.queue.writeBuffer(cmdBuf, 0, buildCmd(t, dt, n, true));
+      const t2 = performance.now();
+      const enc = device.createCommandEncoder();
+      enc.clearBuffer(args, 4, 16);
+      const cp = enc.beginComputePass({ timestampWrites: RB.passTS(true) });
+      cp.setPipeline(clr); cp.setBindGroup(0, clb); cp.dispatchWorkgroups(...clrDisp);
+      cp.setPipeline(comp); cp.setBindGroup(0, cb); cp.dispatchWorkgroups(dx, dy);
+      cp.end();
+      if (!allsw) {
+        const hp = enc.beginRenderPass({ colorAttachments: [], depthStencilAttachment: { view: getDepth(v.W, v.H).createView(), depthLoadOp: 'clear', depthStoreOp: 'discard', depthClearValue: 0 } });
+        hp.setPipeline(hw); hp.setBindGroup(0, hb); hp.drawIndirect(args, 0); hp.end();
+      }
+      const rp = enc.beginRenderPass({
+        colorAttachments: [{ view: gpu.ctx.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: BG[0], g: BG[1], b: BG[2], a: 1 } }],
+        timestampWrites: RB.passTS(false)
+      });
+      rp.setPipeline(res); rp.setBindGroup(0, rb); rp.draw(3); rp.end();
+      const slot = RB.encode(enc, args);
+      device.queue.submit([enc.finish()]);
+      RB.after(slot);
+      return { sim: 0, sync: t2 - t1, render: performance.now() - t2 };
+    },
+    destroy() { [cmdBuf, pos, vel, list, args, pix].forEach(b => b?.destroy()); RB.destroy(); }
+  };
+}
+
+async function makePath(m, n) {
+  switch (m.tier) {
+    case 'base': return m.id === 'canvas' ? canvasPath(n) : pixiPath(n, m.id);
+    case 'cpu': return cpuGpuPath(n, m.id);
+    case 'gpu': return residentPath(n, m.id === 'hybrid');
+    case 'ultra': return ultraPath(n, m.id);
+    case 'raster': return rasterPath(n, m.id);
+  }
+}
+
+// ======================================================================================
+// Main loop, live panel
+// ======================================================================================
+let curMode = null, cur = null, N = 1000000, t = 0, paused = false, director = false, switching = null;
+let lastTS = 0, hudAt = 0;
+const live = { frames: [], cpu: [], gpu: [], spark: [] };
+let measuring = null; // { samples: [] } while the benchmark measures
+
+function setPill(id, ok, text) { const el = $(id); if (!el) return; el.classList.toggle('ok', !!ok); if (text) el.lastChild.textContent = text; }
+function showMsg(html) { const m = $('msg'); m.innerHTML = html || ''; m.style.display = html ? 'block' : 'none'; }
+
+function fits(m, n) { return n <= capOf(m); }
+function whyNot(m, n) {
+  if (m.tier !== 'base' && gpuErr) return 'WebGPU unavailable: ' + gpuErr.message;
+  if (m.tier === 'base' && m.id !== 'canvas' && pixiErr) return pixiErr.message;
+  if (!fits(m, n)) return m.cap ? `capped at ${fmtN(m.cap)} sprites` : m.gpuMade ? `needs ${fmtN(n)} × ${m.bufBytes} B in one buffer; this GPU allows ${fmtN(capOf(m))}` : `CPU versions stop at ${fmtN(CPU_MAX)}`;
+  return null;
+}
+
+async function setMode(id) {
+  const m = modeById(id);
+  if (!m) return false;
+  const job = (async () => {
+    if (cur) { try { cur.destroy(); } catch (e) { console.warn(e); } cur = null; }
+    curMode = m; t = 0; W.clear_cmds();
+    renderModeButtons(); renderModeInfo();
+    const why = whyNot(m, N);
+    if (why) { showMsg(`<b>${esc(m.short)}</b> cannot run here: ${esc(why)}`); return false; }
+    showMsg(`Building ${esc(fmtN(N))} sprites for <b>${esc(m.short)}</b>…`);
+    try {
+      const p = await makePath(m, N);
+      if (curMode !== m) { p.destroy(); return false; }
+      cur = p;
+      canvas.style.visibility = p.el ? 'hidden' : 'visible';
+      showMsg('');
+      if (gpu) await gpu.device.queue.onSubmittedWorkDone();
+      live.frames.length = live.cpu.length = live.gpu.length = live.spark.length = 0;
+      updateHUD();
+      return true;
+    } catch (e) {
+      console.error(e);
+      showMsg(`<b>${esc(m.short)}</b> failed to start: ${esc(e.message || e)}`);
+      return false;
+    }
+  })();
+  switching = job;
+  const ok = await job;
+  if (switching === job) switching = null;
+  return ok;
+}
+
+function frame(ts) {
+  requestAnimationFrame(frame);
+  const interval = lastTS ? ts - lastTS : 0; lastTS = ts;
+  if (canvas.width !== $('stage').clientWidth || canvas.height !== $('stage').clientHeight) sizeCanvas(canvas);
+  if (!cur || switching) return;
+  const dt = paused ? 0 : SCENE.dt;
+  const td = performance.now();
+  W.tick_director(t, dt, director ? 1 : 0);
+  const dirMs = performance.now() - td;
+  let r;
+  try { r = cur.frame(t, dt); } catch (e) { console.error(e); showMsg('Frame failed: ' + esc(e.message || e)); cur.destroy(); cur = null; return; }
+  r.sim += dirMs;
+  t += dt;
+  const cpuMs = r.sim + r.sync + r.render, g = cur.RB?.gpuMs ?? null;
+  live.frames.push(interval); live.cpu.push(r); if (g != null) live.gpu.push(g);
+  if (live.frames.length > 120) { live.frames.shift(); live.cpu.shift(); }
+  if (live.gpu.length > 120) live.gpu.shift();
+  live.spark.push([cpuMs, g]); if (live.spark.length > 120) live.spark.shift();
+  if (measuring && interval > 0) measuring.samples.push({ interval, ...r });
+  if (ts - hudAt > 250) { hudAt = ts; updateHUD(); }
+}
+
+const avg = a => a.length ? a.reduce((s, x) => s + x, 0) / a.length : NaN;
+const pct = (a, p) => { if (!a.length) return NaN; const s = [...a].sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.floor(p * s.length))]; };
+function drawnOf(p) {
+  if (!p?.RB?.args) return null;
+  const a = p.RB.args;
+  return p.raster ? { drawn: a[4], hw: p.allsw ? 0 : a[1] } : p.culls ? { drawn: a[1] } : null;
+}
+function updateHUD() {
+  const fi = live.frames.filter(x => x > 0), f = avg(fi);
+  $('h-fps').textContent = Number.isFinite(f) ? fmt(1000 / f, 1) : '–';
+  $('h-frame').textContent = fmt(f, 2) + ' ms';
+  $('h-sim').textContent = fmt(avg(live.cpu.map(c => c.sim)), 3) + ' ms';
+  $('h-sync').textContent = fmt(avg(live.cpu.map(c => c.sync)), 3) + ' ms';
+  $('h-render').textContent = fmt(avg(live.cpu.map(c => c.render)), 3) + ' ms';
+  $('h-gpu').textContent = !cur?.RB ? 'n/a (not our device)' : hasTS ? fmt(avg(live.gpu), 2) + ' ms' : 'n/a (no timestamp-query)';
+  const up = cur?.upload || 0, fps = 1000 / f;
+  $('h-bw').textContent = !cur ? '–' : up <= cmdBytes ? `0-copy (${up} B)` : `${fmt(up / 1048576, 1)} MiB · ${fmt(up * fps / 1e9, 2)} GB/s${curMode.tier === 'base' && curMode.id !== 'canvas' ? ' (est.)' : ''}`;
+  const d = drawnOf(cur);
+  $('h-calls').textContent = !cur ? '–' : d ? `${d.drawn.toLocaleString()} / ${fmtN(N)} (${fmt(100 * (1 - d.drawn / N), 0)}% culled)${cur.raster ? (cur.allsw ? ' · no HW' : ` · HW ${d.hw.toLocaleString()}`) + (cur.ez ? '' : ' · no EZ') : ''}` : `${fmtN(N)} · ${curMode.drawLbl}`;
+  $('h-mode').innerHTML = curMode ? `${badge(curMode)} ${esc(curMode.short)}` : '–';
+  drawSpark();
+}
+function drawSpark() {
+  const c = $('spark'), x = c.getContext('2d'), w = c.width, h = c.height;
+  x.clearRect(0, 0, w, h);
+  const vals = live.spark.flatMap(s => [s[0], s[1] ?? 0]), mx = Math.max(20, ...vals);
+  const y = v => h - (v / mx) * (h - 2) - 1;
+  x.setLineDash([3, 3]); x.strokeStyle = 'rgba(148,163,184,.5)'; x.beginPath(); x.moveTo(0, y(16.7)); x.lineTo(w, y(16.7)); x.stroke(); x.setLineDash([]);
+  [[0, '#38bdf8'], [1, '#fb7185']].forEach(([k, col]) => {
+    x.strokeStyle = col; x.beginPath();
+    live.spark.forEach((s, i) => { const v = s[k]; if (v == null) return; const px = i / 119 * w; i ? x.lineTo(px, y(v)) : x.moveTo(px, y(v)); });
+    x.stroke();
+  });
+}
+
+// ======================================================================================
+// Input: drag to pan, wheel to zoom, Shift+Click for a shockwave
+// ======================================================================================
+const stageEl = $('stage');
+let drag = null;
+function worldAt(ev) {
+  const r = stageEl.getBoundingClientRect(), v = viewParams();
+  return [v.cx + (ev.clientX - r.left - r.width / 2) / v.ppu, v.cy - (ev.clientY - r.top - r.height / 2) / v.ppu];
+}
+function pulseAt(x, y) { W.spawn_pulse(x, y, 0.75, 0.16, 0.5, 1.8); }
+stageEl.addEventListener('pointerdown', ev => {
+  if (ev.target.closest('button, #hud')) return;
+  if (ev.shiftKey) { const [x, y] = worldAt(ev); pulseAt(x, y); return; }
+  drag = { x: ev.clientX, y: ev.clientY, cx: cam.x, cy: cam.y }; stageEl.setPointerCapture(ev.pointerId);
+});
+stageEl.addEventListener('pointermove', ev => {
+  if (!drag) return;
+  const ppu = viewParams().ppu;
+  cam.x = drag.cx - (ev.clientX - drag.x) / ppu; cam.y = drag.cy + (ev.clientY - drag.y) / ppu;
+});
+stageEl.addEventListener('pointerup', () => { drag = null; });
+stageEl.addEventListener('wheel', ev => {
+  ev.preventDefault();
+  const [wx, wy] = worldAt(ev), f = Math.exp(-ev.deltaY * 0.0015);
+  cam.zoom = Math.min(200, Math.max(0.3, cam.zoom * f));
+  const [nx, ny] = worldAt(ev);
+  cam.x += wx - nx; cam.y += wy - ny;
+}, { passive: false });
+$('btn-zoom').addEventListener('click', () => setZoom(!zoomTest));
+function setZoom(on) { zoomTest = !!on; cam = { ...(zoomTest ? CAM_ZOOM : CAM_DEFAULT) }; $('btn-zoom').setAttribute('aria-pressed', String(zoomTest)); }
+$('btn-pulse').addEventListener('click', () => { const a = Math.random() * 6.283, r = 0.3 + 0.5 * Math.random(); pulseAt(r * Math.cos(a), r * Math.sin(a)); });
+$('btn-director').addEventListener('click', () => { director = !director; $('btn-director').setAttribute('aria-pressed', String(director)); $('btn-director').textContent = 'C-Director: ' + (director ? 'On' : 'Off'); });
+
+// ======================================================================================
+// UI rendered from the catalog
+// ======================================================================================
+function renderTierGrid() {
+  $('tier-grid').innerHTML = TIERS.map(T => `<div class="tier"><div class="tier-lbl"><span>${T.n}. ${esc(T.name)}</span><span>${esc(T.mem)}</span></div>
+  <p class="tier-plain">${esc(T.plain)}</p>
+  <div class="seg" id="modes-${T.id}">${MODES.filter(m => m.tier === T.id).map(m =>
+    `<button data-id="${m.id}" aria-pressed="false" aria-label="${esc(`${m.name}, grade ${m.grade}${m.best ? ', best in group' : ''}`)}" title="${esc(modeTip(m))}">${badge(m)}${esc(m.short)}<span class="tag">${esc(m.tag)}</span></button>`).join('')}</div></div>`).join('');
+  $('tier-grid').querySelectorAll('button[data-id]').forEach(b => b.addEventListener('click', () => { if (!running) setMode(b.dataset.id); }));
+  $('grade-legend').innerHTML = esc(GRADE_NOTE);
+}
+function renderModeButtons() {
+  $('tier-grid').querySelectorAll('button[data-id]').forEach(b => {
+    const m = modeById(b.dataset.id);
+    b.setAttribute('aria-pressed', String(curMode?.id === m.id));
+    b.disabled = running || !!whyNot(m, N);
+    if (whyNot(m, N)) b.title = modeTip(m) + '\nNot available: ' + whyNot(m, N);
+    else b.title = modeTip(m);
+  });
+  document.querySelectorAll('#arch-tbody tr').forEach(tr => tr.classList.toggle('active-row', tr.dataset.id === curMode?.id));
+}
+function renderModeInfo() {
+  const m = curMode;
+  if (!m) { $('mode-info').innerHTML = ''; return; }
+  $('mode-info').innerHTML = `${badge(m)} <b>${esc(m.name)}</b><span class="mi-meta">id ${m.id} · group ${tierOf(m).n} · ${esc(m.simLbl)} → ${esc(m.apiLbl)} · ${esc(m.drawLbl)}</span>
+  <div>${esc(m.plain)}</div><div class="mi-why">${esc(m.why)}${m.needs ? ' Needs: ' + esc(m.needs) + '.' : ''}</div>`;
+}
+function refreshCountOptions() {
+  const sel = $('count'), had = sel.options.length;
+  const maxCap = Math.max(...MODES.map(capOf));
+  sel.innerHTML = COUNTS.map(n => `<option value="${n}" ${n > maxCap ? 'disabled' : ''} ${n === N ? 'selected' : ''}>${fmtN(n)}${n > maxCap ? ' (too big for this GPU)' : ''}</option>`).join('');
+  if (had && curMode) renderModeButtons();
+}
+$('count').addEventListener('change', () => { N = +$('count').value; if (curMode) setMode(fits(curMode, N) ? curMode.id : 'raster'); });
+function renderStatic() {
+  const pairs = a => a.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('');
+  $('g-note').textContent = GRADE_NOTE;
+  $('g-grades').innerHTML = GRADES.map(([g, v]) => `<dt><span class="gr gr-${g}">${g}</span></dt><dd>${esc(v)}</dd>`).join('');
+  $('g-hud').innerHTML = pairs(HUD_HELP);
+  $('g-opts').innerHTML = pairs(OPTIONS_HELP);
+  $('g-terms').innerHTML = pairs(GLOSSARY);
+  $('g-agents').textContent = AGENT_NOTE;
+  $('ctrl-help').innerHTML = OPTIONS_HELP.slice(0, 2).map(([k, v]) => `<b>${esc(k)}:</b> ${esc(v)}`).join(' ');
+  $('map-tbody').innerHTML = MAP_3D_2D.map(r => `<tr><td>${esc(r[0])}</td><td>${esc(r[1])}</td><td class="gain">${esc(r[2])}</td><td><code>${esc(r[3])}</code></td></tr>`).join('');
+  $('arch-tbody').innerHTML = MODES.map(m => `<tr data-id="${m.id}"><td>${badge(m)}</td><td><b>${esc(m.short)}</b> · <code>${m.id}</code></td>
+    <td class="desc-cell">${esc(m.plain)}<details><summary>Technical</summary>${esc(m.desc)}</details></td>
+    <td>${esc(m.simLbl)}</td><td>${esc(m.apiLbl)}</td><td>${m.bytesPerObj ? m.bytesPerObj + ' B' : m.bodyBytes ? m.bodyBytes + ' B stored, 0 uploaded' : m.id === 'canvas' ? '—' : '16 B stored, uploaded once'}</td>
+    <td>${m.bytesPerObj ? fmt(m.bytesPerObj * 1e6 / 1048576, 1) + ' MiB' : m.fixedBytes ? m.fixedBytes + ' B' : '0'}</td><td>${esc(m.drawLbl)}</td></tr>`).join('');
+}
+
+// ======================================================================================
+// Benchmark runner
+// ======================================================================================
+let running = false, stopReq = false, lastRun = null;
+const SUITES = { quick: [600, 1400], std: [1000, 2500], pub: [1500, 4000] };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+async function measureMode(m, n, warm, dur) {
+  const base = { id: m.id, name: m.name, short: m.short, grade: m.grade, best: !!m.best, group: m.tier, plain: m.plain, count: n };
+  const why = whyNot(m, n);
+  if (why) return { ...base, skipped: why };
+  const ok = await setMode(m.id);
+  if (!ok) return { ...base, skipped: ($('msg').textContent || 'failed to start').replace(/^.*?: /, '') };
+  await sleep(warm);
+  if (cur?.RB) cur.RB.gpuSamples.length = 0;
+  measuring = { samples: [] };
+  await sleep(dur);
+  const S = measuring.samples; measuring = null;
+  if (!S.length) return { ...base, skipped: 'no frames rendered' };
+  const iv = S.map(s => s.interval), cpu = S.map(s => s.sim + s.sync + s.render);
+  const g = cur?.RB ? cur.RB.gpuSamples.slice() : [];
+  const fps = 1000 / avg(iv), d = drawnOf(cur);
+  const up = cur?.upload || 0;
+  return {
+    ...base, frames: S.length, fps, frameP50: pct(iv, 0.5), frameP95: pct(iv, 0.95),
+    cpu: avg(cpu), cpuP50: pct(cpu, 0.5), cpuP95: pct(cpu, 0.95),
+    sim: avg(S.map(s => s.sim)), sync: avg(S.map(s => s.sync)), render: avg(S.map(s => s.render)),
+    gpu: g.length ? avg(g) : null, uploadMB: up / 1048576, uploadGBs: up * fps / 1e9,
+    drawn: d ? d.drawn : null, hardware: d && cur.raster ? d.hw : null,
+    earlyZ: cur?.raster ? cur.ez : null, bodyBytes: m.bodyBytes || (m.tier === 'gpu' ? 16 : null)
+  };
+}
+async function runSuite() {
+  if (running) return;
+  running = true; stopReq = false; renderModeButtons();
+  $('run').disabled = true; $('stop').style.display = 'inline-flex';
+  const suite = $('suite').value, [warm, dur] = SUITES[suite] || SUITES.std;
+  const keepMode = curMode?.id, keepCam = { ...cam };
+  cam = { ...(zoomTest ? CAM_ZOOM : CAM_DEFAULT) };
+  const counts = suite === 'sweep' ? SWEEP_COUNTS.filter(n => n <= Math.max(...MODES.map(capOf))) : [N];
+  const all = [];
+  try {
+    for (const n of counts) {
+      N = n; $('count').value = String(n);
+      for (const m of MODES) {
+        if (stopReq) break;
+        $('headline').textContent = `Running ${m.short} @ ${fmtN(n)}…`;
+        const r = await measureMode(m, n, suite === 'sweep' ? 500 : warm, suite === 'sweep' ? 1200 : dur);
+        all.push(r);
+        drawResults(all.filter(x => x.count === n), n, false);
+      }
+      if (stopReq) break;
+    }
+  } finally {
+    running = false; $('run').disabled = false; $('stop').style.display = 'none'; cam = keepCam;
+    lastRun = makeRun(all, suite);
+    window.__bench.results = lastRun;
+    drawResults(all.filter(x => x.count === N), N, true);
+    if (suite === 'sweep') drawSweep(all);
+    ['copy-json', 'copy-md', 'dl-csv'].forEach(id => $(id).disabled = false);
+    renderModeButtons();
+    if (keepMode) setMode(fits(modeById(keepMode), N) ? keepMode : 'raster');
+  }
+  return lastRun;
+}
+$('run').addEventListener('click', runSuite);
+$('stop').addEventListener('click', () => { stopReq = true; });
+
+function drawResults(out, n, done) {
+  const ok = out.filter(r => !r.skipped);
+  const maxC = Math.max(...ok.map(r => r.cpu), 1e-6), maxF = Math.max(...ok.map(r => r.fps), 1);
+  const base = ok.find(r => r.id === 'pxpart') || ok[0];
+  $('cpu').innerHTML = out.map(r => {
+    const m = modeById(r.id);
+    if (r.skipped) return `<div class="row skipped"><div class="lab"><span class="rname">${badge(m)}${esc(r.name)}</span><span class="rmeta">skipped (${esc(r.skipped)})</span></div></div>`;
+    const vs = base && r.id !== base.id && r.cpu > 0 ? `<span class="badge-x">${fmt(base.cpu / r.cpu, 1)}× vs ${esc(base.short)}</span>` : '';
+    return `<div class="row"><div class="lab"><span><span class="rname">${badge(m)}${esc(r.name)}</span>${vs}</span><span class="rmeta"><b>${fmt(r.cpu)} ms</b>${r.gpu != null ? ` · GPU ${fmt(r.gpu)} ms` : ''}</span></div>
+      <div class="track"><i style="width:${(r.sim / maxC * 100).toFixed(2)}%;background:var(--c-sim)"></i><i style="width:${(r.sync / maxC * 100).toFixed(2)}%;background:var(--c-sync)"></i><i style="width:${(r.render / maxC * 100).toFixed(2)}%;background:var(--c-rend)"></i></div>
+      <div class="sub-metrics"><span>sim ${fmt(r.sim)}ms</span><span>upload ${fmt(r.sync)}ms</span><span>submit ${fmt(r.render)}ms</span><span>P95 ${fmt(r.cpuP95)}ms</span><span>copy ${r.uploadMB < 0.01 ? Math.round(r.uploadMB * 1048576) + ' B' : fmt(r.uploadMB, 1) + ' MiB/f'}</span></div></div>`;
+  }).join('');
+  $('fps').innerHTML = ok.map(r => `<div class="row"><div class="lab"><span class="rname">${badge(modeById(r.id))}${esc(r.name)}</span><span class="rmeta">${fmt(r.fps, 1)} fps · frame P50 ${fmt(r.frameP50, 1)}ms / P95 ${fmt(r.frameP95, 1)}ms</span></div>
+    <div class="track"><i style="width:${(r.fps / maxF * 100).toFixed(2)}%;background:var(--c-sync)"></i></div></div>`).join('');
+  const gOk = ok.filter(r => r.gpu != null), maxG = Math.max(...gOk.map(r => r.gpu), 1e-6);
+  $('gpuchart').innerHTML = gOk.length ? gOk.map(r => `<div class="row"><div class="lab"><span class="rname">${badge(modeById(r.id))}${esc(r.name)}</span>
+    <span class="rmeta"><b>${fmt(r.gpu)} ms GPU</b>${r.drawn != null ? ` · drew ${r.drawn.toLocaleString()} of ${n.toLocaleString()} (${fmt(100 * (1 - r.drawn / n), 0)}% culled)` : ''}${r.hardware != null ? ` · HW ${r.hardware.toLocaleString()}` : ''}</span></div>
+    <div class="track"><i style="width:${(r.gpu / maxG * 100).toFixed(2)}%;background:var(--c-rend)"></i></div></div>`).join('')
+    : '<div class="row"><div class="lab"><span class="mute">No GPU timings: this adapter does not expose timestamp-query.</span></div></div>';
+  if (!ok.length) return;
+  const bestG = gOk.slice().sort((a, b) => a.gpu - b.gpu)[0], bestC = ok.slice().sort((a, b) => a.cpu - b.cpu)[0];
+  $('headline').textContent = done ? `${fmtN(n)} sprites: ${bestG ? bestG.short + ' leads at ' + fmt(bestG.gpu) + ' ms GPU' : bestC.short + ' leads at ' + fmt(bestC.cpu) + ' ms CPU'}` : `Running… ${ok.length} of ${MODES.length}`;
+  const pick = id => ok.find(r => r.id === id);
+  const k = [];
+  const px = pick('pxpart'), pc = pick('pxc'), gc8 = pick('gc8'), hy = pick('hybrid'), ul = pick('ultra'), ub = pick('ultra_b2f'), ra = pick('raster'), rn = pick('raster_noez');
+  if (px && pc) k.push(['C/wasm inside PixiJS', fmt(px.cpu / pc.cpu, 1) + '×', 'CPU, Pixi Particles → Pixi + C']);
+  if (px && gc8) k.push(['Raw WebGPU 8 B vs PixiJS', fmt(px.cpu / gc8.cpu, 1) + '×', 'CPU ms per frame']);
+  if (hy) k.push(['GPU-resident CPU cost', fmt(hy.cpu, 3) + ' ms', 'Hybrid + Cull']);
+  if (ul && ub && ul.gpu && ub.gpu) k.push(['Front-to-back early-z', fmt(ub.gpu / ul.gpu, 2) + '×', 'GPU, Ultra2d − F2B → Ultra2d']);
+  if (ra && ul && ra.gpu && ul.gpu) k.push(['Raster2d vs Ultra2d', fmt(ul.gpu / ra.gpu, 2) + '×', 'GPU ms per frame']);
+  if (ra && rn && ra.gpu && rn.gpu) k.push(['Raster2d early-z', fmt(rn.gpu / ra.gpu, 2) + '×', 'GPU, no EZ → EZ']);
+  $('kpis').style.display = k.length ? 'grid' : 'none';
+  $('kpis').innerHTML = k.map(([l, v, s]) => `<div class="kpi"><div class="kl">${esc(l)}</div><div class="kv">${esc(v)}</div><div class="ks">${esc(s)}</div></div>`).join('');
+}
+function drawSweep(all) {
+  const counts = [...new Set(all.map(r => r.count))];
+  $('sweep-box').style.display = 'block';
+  $('sweep-table').innerHTML = `<thead><tr><th>Version</th>${counts.map(n => `<th>${fmtN(n)}</th>`).join('')}</tr></thead><tbody>${MODES.map(m => `<tr><td>${badge(m)} ${esc(m.short)}</td>${counts.map(n => {
+    const r = all.find(x => x.id === m.id && x.count === n);
+    return `<td>${!r || r.skipped ? '–' : `${fmt(r.fps, 0)} fps${r.gpu != null ? ' · ' + fmt(r.gpu, 2) + ' ms' : ''}`}</td>`;
+  }).join('')}</tr>`).join('')}</tbody>`;
+}
+
+// ======================================================================================
+// Exports, environment, describe()
+// ======================================================================================
+function envInfo() {
+  const d = gpu?.device, i = gpu?.info || {};
+  return {
+    page: 'Resident2d', userAgent: navigator.userAgent, crossOriginIsolated: self.crossOriginIsolated,
+    webgpu: gpu ? 'ok' : gpuErr ? 'unavailable: ' + gpuErr.message : 'not started',
+    adapter: { vendor: i.vendor, architecture: i.architecture, device: i.device, description: i.description },
+    timestampQuery: hasTS, features: d ? [...d.features].sort() : [],
+    limits: d ? { maxStorageBufferBindingSize: d.limits.maxStorageBufferBindingSize, maxBufferSize: d.limits.maxBufferSize, maxComputeWorkgroupsPerDimension: d.limits.maxComputeWorkgroupsPerDimension } : {},
+    ceilings: Object.fromEntries(MODES.map(m => [m.id, capOf(m)])),
+    pixi: PIXI ? 'PixiJS ' + PIXI.VERSION : pixiErr ? pixiErr.message : 'not loaded yet',
+    canvas: [canvas.width, canvas.height]
+  };
+}
+function updateEnv() { $('env').textContent = JSON.stringify(envInfo(), null, 2); setPill('p-gpu', !!gpu, gpu ? 'WebGPU' : 'No WebGPU'); setPill('p-ts', hasTS, hasTS ? 'GPU timer' : 'No GPU timer'); }
+function makeRun(results, suite) {
+  return { about: 'Resident2d benchmark run. Every row is one version at one sprite count; fields explains each number.', when: new Date().toISOString(), suite, grade_note: GRADE_NOTE,
+    grades: Object.fromEntries(GRADES), fields: RESULT_FIELDS, device: envInfo(), results };
+}
+function reportMarkdown(run = lastRun) {
+  if (!run) return 'No run yet.';
+  const L = [`# Resident2d report`, '', `${run.when} · suite ${run.suite} · ${run.device.adapter.description || run.device.adapter.vendor || 'unknown GPU'} · ${navigator.userAgent}`, '', GRADE_NOTE, '',
+    '| Grade | Version | `id` | Count | fps | CPU ms | GPU ms | Upload / frame | Drawn | What it does |', '|:---:|---|---|---:|---:|---:|---:|---:|---:|---|'];
+  for (const r of run.results) {
+    const m = modeById(r.id);
+    L.push(r.skipped ? `| ${gradeOf(m)} | ${m.short} | \`${r.id}\` | ${fmtN(r.count)} | skipped: ${r.skipped} | | | | | ${m.plain} |`
+      : `| ${gradeOf(m)} | ${m.short} | \`${r.id}\` | ${fmtN(r.count)} | ${fmt(r.fps, 1)} | ${fmt(r.cpu, 3)} | ${r.gpu != null ? fmt(r.gpu, 2) : 'n/a'} | ${r.uploadMB < 0.01 ? Math.round(r.uploadMB * 1048576) + ' B' : fmt(r.uploadMB, 1) + ' MiB'} | ${r.drawn ?? ''} | ${m.plain} |`);
+  }
+  L.push('', '## Fields', '', ...Object.entries(RESULT_FIELDS).map(([k, v]) => `- \`${k}\`: ${v}`));
+  return L.join('\n');
+}
+function csv(run = lastRun) {
+  if (!run) return '';
+  const cols = ['id', 'name', 'grade', 'best', 'group', 'count', 'skipped', 'fps', 'frameP50', 'frameP95', 'cpu', 'cpuP95', 'sim', 'sync', 'render', 'gpu', 'uploadMB', 'drawn', 'hardware'];
+  return [cols.join(','), ...run.results.map(r => cols.map(c => JSON.stringify(r[c] ?? '')).join(','))].join('\n');
+}
+const copy = async (txt, what) => { try { await navigator.clipboard.writeText(txt); $('copied').textContent = what + ' copied.'; } catch { $('copied').textContent = 'Clipboard blocked; see console.'; console.log(txt); } };
+$('copy-json').addEventListener('click', () => copy(JSON.stringify(lastRun, null, 2), 'JSON'));
+$('copy-md').addEventListener('click', () => copy(reportMarkdown(), 'Markdown report'));
+$('dl-csv').addEventListener('click', () => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv()], { type: 'text/csv' })); a.download = 'resident2d.csv'; a.click(); });
+
+function describe() {
+  return {
+    page: 'Resident2d', sibling: 'Resident3d (https://github.com/palamudin/Resident3d, pinned in this repository as the git submodule reference/Resident3d)',
+    about: 'A browser 2D benchmark: one deterministic scene of orbiting, spinning squares drawn by 16 versions in 5 groups, from Canvas 2D and PixiJS to a WebGPU compute rasterizer. The 2D twin of Resident3d: the same savings, applied to sprites.',
+    grade_note: GRADE_NOTE, grades: Object.fromEntries(GRADES),
+    groups: TIERS.map(T => ({ ...T, versions: MODES.filter(m => m.tier === T.id).map(m => m.id), best: MODES.find(m => m.tier === T.id && m.best)?.id })),
+    versions: MODES.map(m => ({ id: m.id, group: m.tier, button: m.short, name: m.name, grade: m.grade, best: !!m.best, plain: m.plain, why: m.why, needs: m.needs || null, technical: m.desc, cap: capOf(m) })),
+    map_3d_to_2d: MAP_3D_2D.map(([saving, d3, d2, ids]) => ({ saving, resident3d: d3, resident2d: d2, versions: ids })),
+    options: Object.fromEntries(OPTIONS_HELP), live_panel: Object.fromEntries(HUD_HELP), result_fields: RESULT_FIELDS,
+    terms: Object.fromEntries(GLOSSARY), hooks: HOOKS, agent_note: AGENT_NOTE, scene: SCENE
+  };
+}
+function explain(q) {
+  const m = modeById(q);
+  if (m) return `${m.name} (${m.id}, grade ${gradeOf(m)}): ${m.plain} ${m.why}${m.needs ? ' Needs: ' + m.needs + '.' : ''}`;
+  const key = String(q).toLowerCase();
+  for (const [k, v] of [...GLOSSARY, ...OPTIONS_HELP, ...HUD_HELP]) if (k.toLowerCase().includes(key)) return `${k}: ${v}`;
+  return null;
+}
+
+let readyResolve;
+window.__bench = {
+  ready: new Promise(r => { readyResolve = r; }),
+  describe, explain, report: () => reportMarkdown(), results: null, info: envInfo,
+  modes: () => MODES.map(m => ({ id: m.id, group: m.tier, grade: m.grade, best: !!m.best, plain: m.plain, technical: m.desc, needs: m.needs || null, cap: capOf(m), runsAt: whyNot(m, N) ? { count: N, ok: false, why: whyNot(m, N) } : { count: N, ok: true } })),
+  count: n => { if (!COUNTS.includes(n)) return false; N = n; $('count').value = String(n); renderModeButtons(); return true; },
+  setMode, bench: runSuite, pause: on => { paused = !!on; }, zoom: on => setZoom(on),
+  camera: c => { cam = { ...cam, ...c }; return { ...cam }; }, pulse: () => $('btn-pulse').click(),
+  debug: () => ({ mode: curMode?.id, count: N, gpuMs: cur?.RB?.gpuMs ?? null, args: cur?.RB?.args ?? null, ...(drawnOf(cur) || {}) }),
+  snap: (type = 'image/png') => {
+    if (!cur) return null;
+    if (cur.snap) { cur.frame(t, 0); return cur.snap(type); }
+    cur.frame(t, 0);
+    return canvas.toDataURL(type);
+  },
+  frames: async k => { for (let i = 0; i < k; i++) await new Promise(r => requestAnimationFrame(r)); if (gpu) await gpu.device.queue.onSubmittedWorkDone(); }
+};
+
+// ======================================================================================
+// Start
+// ======================================================================================
+renderTierGrid(); renderStatic(); refreshCountOptions(); sizeCanvas(canvas);
+try { await getGPU(); } catch (e) { console.warn(e); }
+updateEnv();
+loadPixi().catch(() => {}).finally(() => { updateEnv(); renderModeButtons(); });
+if (!curMode) {
+  if (!gpu) { N = 100000; refreshCountOptions(); }   // Canvas 2D is the fallback and stops at 100k
+  await setMode(gpu ? 'raster' : 'canvas');
+}
+requestAnimationFrame(frame);
+readyResolve(true);
+}
+</script>
+</body>
+</html>
