@@ -79,6 +79,10 @@ The rule that makes it work: **draw order = sprite index** (a higher index is on
 | **A+** | 5. Resident Raster2d | Raster2d − HW | `raster_allsw` | Raster2d drawing every sprite in the compute shader, however big, with no hand-off of big sprites to the triangle hardware. | Ablation: the same as Raster2d in the default view (every sprite is small); zoomed in, one thread per big sprite stalls its neighbours, and the gap is what the hardware hand-off buys. Needs: WebGPU. |
 | **S-** | 5. Resident Raster2d | Raster2d + Matter | `raster_mat` | Raster2d, then every screen pixel is shaded with a real material baked by Matter Lab Studio (granite, basalt, porphyry or glowing lava): colour, surface bumps, roughness and glow, lit by a moving light. Each pixel already knows which sprite won it, so the material is worked out once per screen pixel, never for hidden sprites. | Raster2d plus a fixed cost per screen pixel: the gap to Raster2d should stay flat as the sprite count grows (1M or 256M sprites cost the same to shade). Needs: WebGPU. |
 
+### Stacked 3D view (sprite stacking)
+
+The **Stacked 3D** button (`__bench.stacked(true)`) shows the same scene as sprite stacks: every sprite becomes 8 slices on a tilted plane (y squashed by 0.62), each slice lifted 0.42 half-sizes above the one below and tapered toward the top. Draw order becomes base screen depth (nearer in front), then slice. Raster2d keeps a 32-bit `atomicMax`: key = 21-bit depth | 4-bit slice | 7-bit colour code (the 96 colours of `colorOf`), so the order stays exact and the resolve rebuilds the colour from the key; big slices go to hardware quads (`rasterStackHwWGSL`) with the same key. Canvas 2D sorts the on-screen sprites by the same key every frame. Constants: `STACK` and `STACK_WGSL` in `src/index.html`. So far it runs in `canvas`, `raster`, `raster_ez` and `raster_allsw`; the other versions report "top-down only so far".
+
 ### Hooks: `window.__bench`
 
 | `window.__bench.` | What it does |

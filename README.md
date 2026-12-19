@@ -48,6 +48,10 @@ Grades for Resident2d follow the measured Resident3d ladder and are provisional 
 
 *Raster2d, 1,000,000 sprites, Zoom In camera (headless render). Default view and zoomed views of every version can be rendered the same way with `__bench.snap()`.*
 
+### Stacked 3D view (sprite stacking)
+
+The **Stacked 3D** button (`__bench.stacked(true)`) shows the same scene as sprite stacks: every sprite becomes 8 slices on a tilted plane (y squashed by 0.62), each slice lifted 0.42 half-sizes above the one below and tapered toward the top. Draw order becomes base screen depth (nearer in front), then slice. Raster2d keeps a 32-bit `atomicMax`: key = 21-bit depth | 4-bit slice | 7-bit colour code (the 96 colours of `colorOf`), so the order stays exact and the resolve rebuilds the colour from the key; big slices go to hardware quads (`rasterStackHwWGSL`) with the same key. Canvas 2D sorts the on-screen sprites by the same key every frame. Constants: `STACK` and `STACK_WGSL` in `src/index.html`. So far it runs in `canvas`, `raster`, `raster_ez` and `raster_allsw`; the other versions report "top-down only so far".
+
 ## License
 
 MIT, see [LICENSE](LICENSE).

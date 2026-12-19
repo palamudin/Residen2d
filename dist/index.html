@@ -338,6 +338,7 @@ pre {
 
   <div id="stage-tools">
     <button class="sbtn" id="btn-zoom" aria-pressed="false" title="A camera zoomed 7× near the disk edge: most sprites fall outside the view (tests culling) and the rest get big (tests the hardware hand-off in Raster)">Zoom In (Cull Test)</button>
+ <button class="sbtn" id="btn-stack" aria-pressed="false" title="Sprite stacking: every sprite becomes a stack of 8 slices on a tilted plane, a fake-3D view of the same scene (Canvas 2D and Raster2d so far)">Stacked 3D: Off</button>
     <button class="sbtn" id="btn-pulse" title="Inject a C-authored radial shockwave with a vortex (or Shift+Click on the disk)">⚡ Shockwave</button>
     <button class="sbtn" id="btn-director" aria-pressed="false" title="Let the C/Wasm gameplay director spawn orbiting shockwaves on its own">C-Director: Off</button>
   </div>
@@ -599,6 +600,7 @@ const OPTIONS_HELP = [
   ['Suite', 'How long each version is warmed up and measured. Scaling Sweep runs every count from 25k up to this GPU\'s ceiling and tabulates fps and GPU ms per count.'],
   ['Run Benchmark', 'Runs every version that fits at the chosen count, one after another, with the default camera, then shows CPU, GPU and fps results with each version\'s grade.'],
   ['Zoom In (Cull Test)', 'A camera 7× closer, near the disk edge: most sprites fall outside the view (tests culling) and the rest are about 25 px wide (Raster2d hands them to the hardware).'],
+  ['Stacked 3D', 'Sprite stacking: the same scene with every sprite drawn as 8 slices on a tilted plane, each lifted above the one below and tapered toward the top, so the squares become little towers. Draw order becomes base screen depth (nearer in front), then slice. Runs in Canvas 2D (sorts the sprites every frame) and Raster2d (a 32-bit key: 21-bit depth, 4-bit slice, 7-bit colour, so atomicMax is still exact). Every slice is a sprite: 8× the pixel work of the top-down view.'],
   ['Drag / scroll', 'Pan and zoom the camera yourself. Benchmarks reset to the default camera unless Zoom In is on.'],
   ['⚡ Shockwave / Shift+Click', 'A C/wasm gameplay event that pushes the sprites outward with a vortex. It works in every version.'],
   ['C-Director', 'Lets C/wasm spawn orbiting shockwaves on its own, like a game\'s gameplay logic.'],
@@ -606,6 +608,7 @@ const OPTIONS_HELP = [
 ];
 const GLOSSARY = [
   ['Sprite', 'One flat object on screen. Here every sprite is a spinning, pulsing coloured square; a game would texture it.'],
+  ['Sprite stacking', 'Faking 3D with flat sprites: an object is a pile of slices drawn bottom to top, each shifted up a little. Rotating every slice together turns the pile like a 3D model.'],
   ['Painter\'s order', 'Drawing back to front so nearer things cover farther ones. In Resident2d the order is the sprite index: a higher index is always on top, in every version.'],
   ['Draw call', 'One "draw this" command to the GPU (or, for Canvas 2D, one fillRect). Each costs CPU time, so one per sprite stalls early.'],
   ['Scene graph', 'An engine\'s tree of objects (PixiJS Container and Sprite). Flexible, but every object\'s transform is rebuilt in JavaScript every frame.'],
@@ -672,6 +675,7 @@ const HOOKS = {
   'snap(type)': 'read back the current frame as a data URL',
   'pause(on)': 'freeze the animation (render the identical frame in two versions)',
   'zoom(on)': 'the Zoom In camera',
+  'stacked(on)': 'the Stacked 3D view (sprite stacking); versions that do not support it yet report why',
   'camera({x, y, zoom})': 'manual camera; the disk has radius 1 and zoom 1 fits it',
   'pulse()': 'a C/wasm shockwave'
 };
@@ -686,6 +690,14 @@ const CPU_MAX = 1 << 20;
 const COUNTS = [10000, 25000, 50000, 100000, 250000, 500000, 1000000, 2000000, 4000000, 8000000, 16000000, 32000000, 64000000, 128000000, 256000000];
 const SWEEP_COUNTS = [25000, 100000, 500000, 1000000, 4000000, 16000000, 64000000, 256000000];
 const MAT_SIZE = 256, MAT_LAYERS = 4, MAT_NAMES = ['granite', 'basalt', 'porphyry', 'lava']; // Matter Lab atlas
+// Stacked view (sprite stacking): every sprite becomes STACK.K slices on a plane tilted by SQUASH, each slice
+// lifted LIFT half-sizes above the one below and tapered toward the top. Draw order = base screen y (nearer in
+// front), then slice (higher on top). Shared by Canvas 2D (CPU) and Raster2d (WGSL); see stackKey / STACK_WGSL.
+const STACK = { K: 8, SQUASH: 0.62, LIFT: 0.42, TAPER: 0.55, DQ: 2097150 };
+const STACK_OK = ['canvas', 'raster', 'raster_ez', 'raster_allsw'];
+const stackTaper = s => 1 - STACK.TAPER * (s / (STACK.K - 1)) ** 2;
+const stackShade = s => 0.45 + 0.55 * s / (STACK.K - 1);
+let stacked = false;
 const INLINE_MAX = 64; // Raster2d: sprites with a pixel box up to this many px² are drawn in the compute pass
 let GPU_BIND = 256 * 1024 * 1024;
 const DEPTH_MAX = (1 << 24) - 1; // depth-buffer draw order is exact up to 2^24 sprites (f32 integers)
@@ -1091,6 +1103,133 @@ var<workgroup> wvis: atomic<u32>;
   workgroupBarrier();
   if (li == 0u) { let c = atomicLoad(&wvis); if (c > 0u) { atomicAdd(&args[4], c); } }
 }`;
+// Sprite stacking in Raster2d. Key = base depth (21 bits) | slice (4 bits) | colour code (7 bits: palette * 16 +
+// shade level, exactly the 96 colours of colorOf), so a 32-bit atomicMax is exact painter's order for stacks and the
+// resolve rebuilds the colour from the key alone.
+const STACK_WGSL = /* wgsl */`
+const SK: u32 = ${STACK.K}u;
+const SQ: f32 = ${STACK.SQUASH};
+const LIFT: f32 = ${STACK.LIFT};
+fn taper(k: u32) -> f32 { let f = f32(k) / f32(SK - 1u); return 1.0 - ${STACK.TAPER} * f * f; }
+fn colCode(i: u32) -> u32 { return (hash2d(i ^ 0x5bd1e995u) % 6u) * 16u + u32(min(15.0, floor(f32(i) / f32(cmd.n) * 16.0))); }
+fn stackBase(p: vec2f) -> vec2f {                     // base centre in pixels, on the tilted plane
+  let cl = (p - cmd.view.xy) * cmd.view.zw;
+  return vec2f((cl.x + 1.0) * 0.5 * cmd.px.x, (1.0 - cl.y * SQ) * 0.5 * cmd.px.y);
+}
+fn stackDepth(by: f32) -> u32 { return u32(clamp((by + cmd.px.y) / (3.0 * cmd.px.y), 0.0, 1.0) * ${STACK.DQ}.0) + 1u; }
+fn stackKey(dq: u32, k: u32, col: u32) -> u32 { return (dq << 11u) | (k << 7u) | col; }
+`;
+const rasterStackWGSL = (ez, allsw) => COMMON_WGSL + STACK_WGSL + /* wgsl */`
+@group(0) @binding(1) var<storage, read_write> pos: array<vec2f>;
+@group(0) @binding(2) var<storage, read_write> vel: array<vec2f>;
+@group(0) @binding(3) var<storage, read_write> pix: array<atomic<u32>>;
+@group(0) @binding(4) var<storage, read_write> list: array<u32>;
+@group(0) @binding(5) var<storage, read_write> args: array<atomic<u32>>;
+var<workgroup> wvis: atomic<u32>;
+@compute @workgroup_size(256) fn main(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) nw: vec3u, @builtin(local_invocation_index) li: u32) {
+  if (li == 0u) { atomicStore(&wvis, 0u); }
+  workgroupBarrier();
+  let i = linearIndex(g, nw);
+  if (i < cmd.n) {
+    var p = pos[i];
+    var v = vel[i];
+    advance(&p, &v);
+    pos[i] = p;
+    vel[i] = v;
+    let W = cmd.px.x;
+    let H = cmd.px.y;
+    let ppu = cmd.view.w * H * 0.5;
+    let b = stackBase(p);
+    let ang = angleOf(i);
+    let ca = cos(ang);
+    let sa = sin(ang);
+    let spx = scaleOf(i, p) * ppu;
+    let ext = spx * (abs(ca) + abs(sa));
+    // whole stack's box: base slice down to the top slice's lift
+    if (b.x + ext >= 0.0 && b.x - ext <= W && b.y + ext * SQ >= 0.0 && b.y - ext * SQ - f32(SK) * LIFT * spx <= H) {
+      atomicAdd(&wvis, 1u);
+      let base = stackKey(stackDepth(b.y), 0u, colCode(i));
+      let iw = u32(W);
+      for (var k = 0u; k < SK; k++) {
+        let h = spx * taper(k);
+        let e = h * (abs(ca) + abs(sa));
+        let cy = b.y - f32(k) * LIFT * spx;
+        let x0 = max(0.0, ceil(b.x - e - 0.5));
+        let x1 = min(W - 1.0, floor(b.x + e - 0.5));
+        let y0 = max(0.0, ceil(cy - e * SQ - 0.5));
+        let y1 = min(H - 1.0, floor(cy + e * SQ - 0.5));
+        if (x1 < x0 || y1 < y0) { continue; }
+        let key = base | (k << 7u);
+        if (${allsw ? 'false' : `(x1 - x0 + 1.0) * (y1 - y0 + 1.0) > ${INLINE_MAX}.0`}) {
+          let hs = atomicAdd(&args[1], 1u);            // big slice: hardware quad
+          if (hs < arrayLength(&list)) { list[hs] = i * SK + k; }
+          continue;
+        }
+        for (var y = y0; y <= y1; y += 1.0) {
+          let dy = (y + 0.5 - cy) / SQ;
+          let row = u32(y) * iw;
+          for (var x = x0; x <= x1; x += 1.0) {
+            let dx = x + 0.5 - b.x;
+            let lx = ca * dx - sa * dy;
+            let ly = -sa * dx - ca * dy;
+            if (abs(lx) <= h && abs(ly) <= h) {
+              let o = row + u32(x);
+              ${ez ? 'if (atomicLoad(&pix[o]) >= key) { continue; }' : ''}
+              atomicMax(&pix[o], key);
+            }
+          }
+        }
+      }
+    }
+  }
+  workgroupBarrier();
+  if (li == 0u) { let c = atomicLoad(&wvis); if (c > 0u) { atomicAdd(&args[4], c); } }
+}`;
+// Big stacked slices on the hardware: one quad per list entry (sprite * K + slice), same key, same atomicMax
+const rasterStackHwWGSL = ez => COMMON_WGSL + STACK_WGSL + /* wgsl */`
+@group(0) @binding(1) var<storage, read> pos: array<vec2f>;
+@group(0) @binding(2) var<storage, read> list: array<u32>;
+@group(0) @binding(3) var<storage, read_write> pix: array<atomic<u32>>;
+@vertex fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VO {
+  let e = list[ii];
+  let i = e / SK;
+  let k = e % SK;
+  let p = pos[i];
+  let spx = scaleOf(i, p) * cmd.view.w * cmd.px.y * 0.5;
+  let h = spx * taper(k);
+  let b = stackBase(p);
+  let ang = angleOf(i);
+  let c = cos(ang);
+  let sn = sin(ang);
+  let u = (f32(vi & 1u) * 2.0 - 1.0) * h;
+  let w = (f32(vi >> 1u) * 2.0 - 1.0) * h;
+  let px = vec2f(b.x + c * u - sn * w, b.y - f32(k) * LIFT * spx + (-sn * u - c * w) * SQ);
+  var o: VO;
+  o.pos = vec4f(px.x / cmd.px.x * 2.0 - 1.0, 1.0 - px.y / cmd.px.y * 2.0, 0.5, 1.0);
+  o.col = vec3f(0.0);
+  o.key = stackKey(stackDepth(b.y), k, colCode(i));
+  return o;
+}
+@fragment fn fsAtomic(v: VO) {
+  let o = u32(v.pos.y) * u32(cmd.px.x) + u32(v.pos.x);
+  ${ez ? 'if (atomicLoad(&pix[o]) >= v.key) { return; }' : ''}
+  atomicMax(&pix[o], v.key);
+}`;
+const RASTER_STACK_RESOLVE_WGSL = COMMON_WGSL + STACK_WGSL + /* wgsl */`
+@group(0) @binding(1) var<storage, read> pixr: array<u32>;
+@vertex fn vsFull(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4f {
+  let x = f32((vi << 1u) & 2u);
+  let y = f32(vi & 2u);
+  return vec4f(x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0, 1.0);
+}
+@fragment fn fsResolve(@builtin(position) fp: vec4f) -> @location(0) vec4f {
+  let key = pixr[u32(fp.y) * u32(cmd.px.x) + u32(fp.x)];
+  if (key == 0u) { return vec4f(${BG.map(v => v.toFixed(5)).join(', ')}, 1.0); }
+  var pal = array<vec3f, 6>(${PAL.map(c => `vec3f(${c.join(', ')})`).join(', ')});
+  let col = key & 127u;
+  let k = (key >> 7u) & 15u;
+  return vec4f(pal[col / 16u] * (0.35 + 0.65 * f32(col % 16u) / 15.0) * (0.45 + 0.55 * f32(k) / f32(SK - 1u)), 1.0);
+}`;
 const RASTER_CLEAR_WGSL = /* wgsl */`
 @group(0) @binding(0) var<storage, read_write> pix4: array<vec4u>;
 @compute @workgroup_size(256) fn clear(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) nw: vec3u) {
@@ -1325,6 +1464,7 @@ async function canvasPath(n) {
       const v = viewParams(), hw = c.width / 2, hh = c.height / 2, ppu = v.ppu;
       ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.fillStyle = bgCss; ctx.fillRect(0, 0, c.width, c.height);
       let last = -1;
+      if (stacked) { drawStacked(ctx, rec, n, fillIdx, v, c.width, c.height); return { sim: t1 - t0, sync: 0, render: performance.now() - t1 }; }
       for (let i = 0; i < n; i++) {
         const j = i * 4, sx = hw + (rec[j] - v.cx) * ppu, sy = hh - (rec[j + 1] - v.cy) * ppu, s = rec[j + 3] * ppu;
         if (sx < -2 * s || sy < -2 * s || sx > c.width + 2 * s || sy > c.height + 2 * s) continue;
@@ -1338,6 +1478,37 @@ async function canvasPath(n) {
     snap: (type) => c.toDataURL(type),
     destroy() { c.remove(); }
   };
+}
+
+// Canvas 2D sprite stacking: sort the on-screen sprites by stackKey, then draw each stack bottom slice first
+const STACK_FILLS = (() => { const a = []; for (let p = 0; p < 6; p++) for (let l = 0; l < 16; l++) for (let k = 0; k < STACK.K; k++) { const f = (0.35 + 0.65 * l / 15) * stackShade(k); a.push(`rgb(${PAL[p].map(c => Math.round(c * f * 255)).join(',')})`); } return a; })();
+let stackSort = null;
+function drawStacked(ctx, rec, n, fillIdx, v, Wc, Hc) {
+  const hw = Wc / 2, hh = Hc / 2, ppu = v.ppu, SQ = STACK.SQUASH, K = STACK.K;
+  if (!stackSort || stackSort.length < n) stackSort = new Float64Array(n);
+  let m = 0;
+  for (let i = 0; i < n; i++) {
+    const j = i * 4, sx = hw + (rec[j] - v.cx) * ppu, sy = hh - (rec[j + 1] - v.cy) * ppu * SQ, s = rec[j + 3] * ppu;
+    const lift = K * STACK.LIFT * s;
+    if (sx < -2 * s || sy < -2 * s || sx > Wc + 2 * s || sy - lift > Hc + 2 * s) continue;
+    const dq = Math.floor(Math.min(1, Math.max(0, (sy + Hc) / (3 * Hc))) * STACK.DQ) + 1;
+    stackSort[m++] = dq * 131072 * 128 + fillIdx[i] * 131072 + (i & 131071) ; // stackKey order (base depth, colour), then index
+  }
+  const keys = stackSort.subarray(0, m).sort();
+  let last = -1;
+  for (let q = 0; q < m; q++) {
+    const kq = keys[q], low = kq % (131072 * 128), f = Math.floor(low / 131072);
+    // recover the index: the low 17 bits hold i mod 2^17; Canvas 2D stops at 100k, so that is i itself
+    const i = low % 131072, j = i * 4;
+    const sx = hw + (rec[j] - v.cx) * ppu, sy = hh - (rec[j + 1] - v.cy) * ppu * SQ, s = rec[j + 3] * ppu;
+    const c0 = Math.cos(rec[j + 2]), s0 = Math.sin(rec[j + 2]);
+    for (let k = 0; k < K; k++) {
+      const h = s * stackTaper(k), fk = f * K + k;
+      if (fk !== last) { ctx.fillStyle = STACK_FILLS[fk]; last = fk; }
+      ctx.setTransform(c0 * h, -s0 * h * SQ, -s0 * h, -c0 * h * SQ, sx, sy - k * STACK.LIFT * s);
+      ctx.fillRect(-1, -1, 2, 2);
+    }
+  }
 }
 
 let PIXI = null, pixiErr = null;
@@ -1555,17 +1726,18 @@ async function ultraPath(n, variant) {
 // ======================================================================================
 async function rasterPath(n, variant) {
   const { device } = await getGPU();
-  const ez = variant === 'raster_ez', allsw = variant === 'raster_allsw';
+  const ez = variant === 'raster_ez', allsw = variant === 'raster_allsw', stk = stacked && variant !== 'raster_mat';
   const cmdBuf = mkBuf(device, cmdBytes, BU().UNIFORM | BU().COPY_DST, 'cmd');
   const { pos, vel } = genScene(device, n, cmdBuf);
-  const list = mkBuf(device, allsw ? 16 : Math.min(n, 1 << 24) * 4, BU().STORAGE, 'hw-list');
+  const list = mkBuf(device, allsw ? 16 : Math.min(n * (stk ? STACK.K : 1), 1 << 24) * 4, BU().STORAGE, 'hw-list');
   const args = mkBuf(device, 32, BU().STORAGE | BU().INDIRECT | BU().COPY_DST | BU().COPY_SRC, 'args');
   device.queue.writeBuffer(args, 0, new Uint32Array([4, 0, 0, 0, 0, 0, 0, 0]));
-  const comp = computePipe(`rmain${ez}${allsw}`, rasterWGSL(ez, allsw), 'main');
+  const comp = stk ? computePipe(`rsmain${ez}${allsw}`, rasterStackWGSL(ez, allsw), 'main') : computePipe(`rmain${ez}${allsw}`, rasterWGSL(ez, allsw), 'main');
   const clr = computePipe('rclear', RASTER_CLEAR_WGSL, 'clear');
-  const hw = renderPipe('rhw' + ez, rasterHwWGSL(ez), { fsEntry: 'fsAtomic', noColor: true });
+  const hw = stk ? renderPipe('rshw' + ez, rasterStackHwWGSL(ez), { fsEntry: 'fsAtomic', noColor: true }) : renderPipe('rhw' + ez, rasterHwWGSL(ez), { fsEntry: 'fsAtomic', noColor: true });
   const mat = variant === 'raster_mat' ? await getMaterials(device) : null;
   const res = mat ? renderPipe('rmat', RASTER_MAT_WGSL, { depth: false, vsEntry: 'vsFull', fsEntry: 'fsMat' })
+    : stk ? renderPipe('rsres', RASTER_STACK_RESOLVE_WGSL, { depth: false, vsEntry: 'vsFull', fsEntry: 'fsResolve' })
     : renderPipe('rres', RASTER_RESOLVE_WGSL, { depth: false, vsEntry: 'vsFull', fsEntry: 'fsResolve' });
   const RB = makeReadback(device, allsw ? ['raster', mat ? 'materials' : 'resolve'] : ['raster', 'hardware', mat ? 'materials' : 'resolve']);
   let pix = null, pw = 0, ph = 0, cb, clb, hb, rb, clrDisp;
@@ -1586,7 +1758,7 @@ async function rasterPath(n, variant) {
     clrDisp = dispatchSize(Math.ceil(w * h / 4));
   }
   return {
-    upload: cmdBytes, RB, culls: true, raster: true, ez, allsw,
+    upload: cmdBytes, RB, culls: true, raster: true, ez, allsw, stacked: stk,
     frame(t, dt) {
       const t1 = performance.now();
       const v = viewParams();
@@ -1642,6 +1814,7 @@ function fits(m, n) { return n <= capOf(m); }
 function whyNot(m, n) {
   if (m.tier !== 'base' && gpuErr) return 'WebGPU unavailable: ' + gpuErr.message;
   if (m.tier === 'base' && m.id !== 'canvas' && pixiErr) return pixiErr.message;
+  if (stacked && !STACK_OK.includes(m.id)) return 'top-down only so far: the Stacked 3D view runs in Canvas 2D and Raster2d (raster, raster_ez, raster_allsw)';
   if (!fits(m, n)) return m.cap ? `capped at ${fmtN(m.cap)} sprites` : m.gpuMade ? `needs ${fmtN(n)} × ${m.bufBytes} B in one buffer; this GPU allows ${fmtN(capOf(m))}` : `CPU versions stop at ${fmtN(CPU_MAX)}`;
   return null;
 }
@@ -1766,6 +1939,12 @@ stageEl.addEventListener('wheel', ev => {
   cam.x += wx - nx; cam.y += wy - ny;
 }, { passive: false });
 $('btn-zoom').addEventListener('click', () => setZoom(!zoomTest));
+$('btn-stack').addEventListener('click', () => setStacked(!stacked));
+function setStacked(on) {
+  stacked = !!on;
+  $('btn-stack').setAttribute('aria-pressed', String(stacked)); $('btn-stack').textContent = 'Stacked 3D: ' + (stacked ? 'On' : 'Off');
+  if (curMode) return setMode(whyNot(curMode, N) && stacked ? 'raster' : curMode.id);
+}
 function setZoom(on) { zoomTest = !!on; cam = { ...(zoomTest ? CAM_ZOOM : CAM_DEFAULT) }; $('btn-zoom').setAttribute('aria-pressed', String(zoomTest)); }
 $('btn-pulse').addEventListener('click', () => { const a = Math.random() * 6.283, r = 0.3 + 0.5 * Math.random(); pulseAt(r * Math.cos(a), r * Math.sin(a)); });
 $('btn-director').addEventListener('click', () => { director = !director; $('btn-director').setAttribute('aria-pressed', String(director)); $('btn-director').textContent = 'C-Director: ' + (director ? 'On' : 'Off'); });
@@ -2006,7 +2185,7 @@ window.__bench = {
   describe, explain, report: () => reportMarkdown(), results: null, info: envInfo,
   modes: () => MODES.map(m => ({ id: m.id, group: m.tier, grade: m.grade, best: !!m.best, plain: m.plain, technical: m.desc, needs: m.needs || null, cap: capOf(m), runsAt: whyNot(m, N) ? { count: N, ok: false, why: whyNot(m, N) } : { count: N, ok: true } })),
   count: n => { if (!COUNTS.includes(n)) return false; N = n; $('count').value = String(n); renderModeButtons(); return true; },
-  setMode, bench: runSuite, pause: on => { paused = !!on; }, zoom: on => setZoom(on),
+  setMode, bench: runSuite, pause: on => { paused = !!on; }, zoom: on => setZoom(on), stacked: on => setStacked(on),
   camera: c => { cam = { ...cam, ...c }; return { ...cam }; }, pulse: () => $('btn-pulse').click(),
   debug: () => ({ mode: curMode?.id, count: N, gpuMs: cur?.RB?.gpuMs ?? null, gpuPasses: passObj(cur?.RB, 'passMs'), args: cur?.RB?.args ?? null, ...(drawnOf(cur) || {}) }),
   snap: (type = 'image/png') => {
